@@ -47,17 +47,21 @@ not as an operating-system sandbox for untrusted repositories.
 
 - Prefer the default Pi model unless the task clearly needs a particular provider, context size, reasoning support, or input capability.
 - Use `pi_list_models` only when model selection is necessary. Prefer a focused `query` such as `"gpt 5.5 reasoning"` instead of listing every model.
-- Prefer `pi_run` for normal delegation. It starts once, waits internally, and returns the final answer plus structured workspace metadata.
-- Use `pi_start` only for advanced background control or when cancellation/status inspection is explicitly needed.
+
+### Prefer Codex completion hooks
+
+1. When the bundled hooks are enabled and trusted, prefer `pi_start` with `hook_notify: true` for both single and concurrent tasks. Keep the returned run IDs. For an intentionally detached task, omit this flag.
+2. Continue independent work. If only Pi work remains, give a brief waiting update and let the Stop hook wait. Do not claim completion while results are outstanding. Avoid status loops, repeated waits and sleep calls.
+3. On a PostToolUse completion notice or Stop continuation, match the ID against outstanding tasks and call `pi_read_result` once per ID. Ignore duplicate notices for handled runs. Check the terminal state, review changes and finish the original request. A notification alone does not establish success.
+4. If hook availability is unknown, check the host's hook status when available. Use the fallback below if hooks are unsupported, untrusted, unavailable or interrupted. Do not bypass hook trust.
+
+### Fallback and recovery
+
+- Use `pi_run` for a single blocking task if the transport allows it. Otherwise start with `pi_start` and block on `pi_wait` for one ID or `pi_wait_any` for several. Remove each terminal ID. With a 120-second transport timeout, use `timeout_ms: 100000` and repeat only on a running heartbeat, inside one invocation where possible. Omit the timeout for an unlimited transport.
+- For interrupted waits, use `pi_read_result` if finished. Resume waiting for pending IDs without restarting the task. The separate `notify_on_completion` flag is for clients that handle custom MCP notifications.
 - Before calling `pi_steer`, call `pi_get_run_status` and confirm the run is `running`. A steer acknowledgement confirms that Pi accepted the RPC request; inspect later status/events or the final result to verify that the agent acted on it.
 - Use `pi_get_run_events` only when the bounded status snapshot does not show enough context to decide whether or how to steer.
 - Use `pi_wait`, `pi_read_result`, or `pi_get_run` to retrieve the run's `session_id`. Pass that `session_id` to a subsequent `pi_start` to continue the conversation.
-- For concurrent runs, block with `pi_wait_any` on the outstanding IDs. Remove each terminal ID. Keep transport heartbeats inside one tool invocation. In a functions.exec host with notify(), send a compact notice with run_id and state on completion while doing other work, then collect the result from that cell. When idle, use a long functions.wait yield (e.g. 600000 ms). Avoid short status checks. Keep the turn open.
-- Only set pi_start notify_on_completion=true for clients handling notifications/pi/run_completed. Use pi_read_result on receipt.
-- For an advanced `pi_start` run, call `pi_wait` with `timeout_ms: 100000` to receive a progress heartbeat before the MCP transport timeout. Continue only when a heartbeat is returned.
-- A heartbeat response includes `{"state": "running", "progress": {"elapsed_ms": ..., "tool_calls_count": ...}}`. Do not treat this as a terminal result.
-- Omit `timeout_ms` or set it to 0 to block until the run completes (only suitable when the MCP transport timeout is very high).
-- Use `pi_read_result` only when the original wait connection was interrupted after the Pi run completed.
 - After an implement timeout, preserve the source workspace. To finish saved changes, use resume_from_run_id with the same working_directory and agent, describe remaining work and omit session_id. Verify the combined patch before discarding either workspace. If recovery fails, inspect the original patch before considering a restart.
 - Use `pi_get_run` for diagnostics and recovery only. It also exposes the `session_id` for the run.
 - Prefer `workspace_mode: auto`; git repositories use isolated snapshot worktrees that include current tracked and untracked coordinator changes while returning only Pi's delta.

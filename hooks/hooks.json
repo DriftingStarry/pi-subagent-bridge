@@ -1,0 +1,33 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__pi[_-]subagent[_-]bridge__pi_start$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$PLUGIN_ROOT/server/dist/hook-cli.js\" post-tool-use",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "node \"$PLUGIN_ROOT/server/dist/hook-cli.js\" post-tool-use-wait",
+            "timeout": 14460,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$PLUGIN_ROOT/server/dist/hook-cli.js\" stop",
+            "timeout": 14460
+          }
+        ]
+      }
+    ]
+  }
+}

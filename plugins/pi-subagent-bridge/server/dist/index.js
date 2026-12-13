@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -6,10 +5,12 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema, } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { AGENT_PROFILE_NAMES } from "./agent-profiles.js";
+import { HookNotifyStore } from "./hook-notify.js";
 import { listModels } from "./model-catalog.js";
 import { preparePiEnvironment } from "./pi-environment.js";
 import { RunManager } from "./run-manager.js";
 import { discoverRuntime, findExecutable } from "./runtime-discovery.js";
+import { prepareBridgeDataDir } from "./state-dir.js";
 import { ToolCallStore } from "./tool-call-store.js";
 const StartSchema = z.object({
     task: z.string().min(1),
@@ -24,6 +25,7 @@ const StartSchema = z.object({
         .enum(["auto", "snapshot", "clean_head", "worktree", "direct"])
         .optional(),
     notify_on_completion: z.boolean().optional(),
+    hook_notify: z.boolean().optional(),
 });
 const RunIdSchema = z.object({ run_id: z.string().uuid() });
 const WaitAnySchema = z.object({
@@ -44,7 +46,16 @@ const SteerSchema = z.object({
     message: z.string().min(1).max(4000),
 });
 const ModelsSchema = z.object({ query: z.string().optional() });
-const dataDir = prepareDataDir();
+const dataDir = prepareBridgeDataDir();
+const hookNotifyStore = new HookNotifyStore({
+    rootDir: path.join(dataDir, "hook-notify"),
+});
+try {
+    hookNotifyStore.prune();
+}
+catch {
+    // Notification state is best effort and must never block MCP startup.
+}
 const runtime = discoverRuntime();
 const piEnvironment = preparePiEnvironment(runtime.env, dataDir);
 const piEnv = piEnvironment.env;
@@ -72,6 +83,14 @@ const manager = new RunManager({
     maxConcurrentRuns: envInt("PI_BRIDGE_MAX_CONCURRENT_RUNS", 4),
     killGraceMs: envInt("PI_BRIDGE_KILL_GRACE_MS", 500),
     redactFinalAnswers: process.env.PI_BRIDGE_REDACT_FINAL_ANSWERS === "1",
+    onTerminal: (event) => {
+        try {
+            hookNotifyStore.publishTerminal(event.run_id, event.state);
+        }
+        catch {
+            // Terminal publication is best effort; the MCP result remains canonical.
+        }
+    },
     onProgress: (event) => {
         void server
             ?.sendLoggingMessage({
@@ -94,7 +113,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
         {
             name: "pi_run",
-            description: "Preferred one-call delegation API. Start a Pi coding subagent, wait for completion, and return its answer and structured workspace handoff.",
+            description: "Blocking fallback for clients without completion hooks. Start a Pi coding subagent, wait for completion, and return its answer and structured workspace handoff.",
             inputSchema: {
                 type: "object",
                 required: ["task", "working_directory"],
@@ -155,7 +174,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         {
             name: "pi_start",
-            description: "Start a Pi RPC subprocess and return a stable run_id immediately. Optionally pass a session_id to continue that Pi session.",
+            description: "Prefer hook_notify=true with trusted Codex hooks. Start a Pi RPC subprocess and return a stable run_id immediately. Optionally pass a session_id to continue that Pi session.",
             inputSchema: {
                 type: "object",
                 required: ["task", "working_directory"],
@@ -183,6 +202,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
                     notify_on_completion: {
                         type: "boolean",
                         description: "When true, send one notifications/pi/run_completed MCP notification to this connection after the run reaches a terminal state. The payload contains only run_id and state, never the final answer. Defaults to false.",
+                    },
+                    hook_notify: {
+                        type: "boolean",
+                        description: "When true, publish terminal state and a result-read marker for Codex hooks. Defaults to false. Does not expose the final answer through hook state.",
                     },
                 },
                 additionalProperties: false,
@@ -387,7 +410,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         {
             name: "pi_read_result",
-            description: "Read an already completed result if the original wait connection was interrupted.",
+            description: "Read a terminal result after a Codex completion hook or an interrupted wait.",
             inputSchema: {
                 type: "object",
                 required: ["run_id"],
@@ -404,7 +427,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     try {
         switch (name) {
             case "pi_run": {
-                const { notify_on_completion: _notifyOnCompletion, ...startInput } = StartSchema.parse(args ?? {});
+                const { notify_on_completion: _notifyOnCompletion, hook_notify: _hookNotify, ...startInput } = StartSchema.parse(args ?? {});
                 const started = await manager.start(startInput);
                 return jsonResult(await manager.wait(started.run_id));
             }
@@ -419,8 +442,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
                     cacheTtlMs: envInt("PI_BRIDGE_MODEL_CACHE_TTL_MS", 60_000),
                 }, ModelsSchema.parse(args ?? {}).query));
             case "pi_start": {
-                const { notify_on_completion: notifyOnCompletion, ...startInput } = StartSchema.parse(args ?? {});
+                const { notify_on_completion: notifyOnCompletion, hook_notify: hookNotify, ...startInput } = StartSchema.parse(args ?? {});
                 const started = await manager.start(startInput);
+                if (hookNotify) {
+                    try {
+                        hookNotifyStore.trackRun(started.run_id, manager.getRun(started.run_id).state);
+                    }
+                    catch {
+                        // An unwritable notification directory must not fail the run.
+                    }
+                }
                 if (notifyOnCompletion) {
                     const sendNotification = extra.sendNotification;
                     manager.subscribeCompletion(started.run_id, (event) => {
@@ -441,11 +472,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
                     timeout_ms: z.number().int().min(0).optional(),
                 })
                     .parse(args ?? {});
-                return jsonResult(await manager.wait(waitArgs.run_id, waitArgs.timeout_ms));
+                const result = await manager.wait(waitArgs.run_id, waitArgs.timeout_ms);
+                markResultRead(result);
+                return jsonResult(result);
             }
             case "pi_wait_any": {
                 const waitArgs = WaitAnySchema.parse(args ?? {});
-                return jsonResult(await manager.waitAny(waitArgs.run_ids, waitArgs.timeout_ms, extra.signal));
+                const result = await manager.waitAny(waitArgs.run_ids, waitArgs.timeout_ms, extra.signal);
+                markResultRead(result);
+                return jsonResult(result);
             }
             case "pi_get_run_status":
                 return jsonResult(manager.getRunSnapshot(RunIdSchema.parse(args ?? {}).run_id));
@@ -476,8 +511,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
             }
             case "pi_get_run":
                 return jsonResult(manager.getRun(RunIdSchema.parse(args ?? {}).run_id));
-            case "pi_read_result":
-                return jsonResult(manager.readResult(RunIdSchema.parse(args ?? {}).run_id));
+            case "pi_read_result": {
+                const result = manager.readResult(RunIdSchema.parse(args ?? {}).run_id);
+                markResultRead(result);
+                return jsonResult(result);
+            }
             default:
                 throw new Error(`Unknown tool: ${name}`);
         }
@@ -500,6 +538,20 @@ process.once("beforeExit", () => void manager.shutdown());
 const keepAlive = setInterval(() => undefined, 1 << 30);
 await server.connect(new StdioServerTransport());
 process.stdin.resume();
+function markResultRead(result) {
+    if (result.state !== "completed" &&
+        result.state !== "failed" &&
+        result.state !== "stopped" &&
+        result.state !== "timed_out") {
+        return;
+    }
+    try {
+        hookNotifyStore.markRead(result.run_id);
+    }
+    catch {
+        // Read markers are advisory and must not hide a completed result.
+    }
+}
 function jsonResult(value) {
     return {
         content: [{ type: "text", text: summarizeResult(value) }],
@@ -647,31 +699,6 @@ function envInt(name, fallback) {
 }
 function splitArgs(input) {
     return input ? input.split(/\s+/).filter(Boolean) : undefined;
-}
-function dataDirCandidates() {
-    if (process.env.PI_BRIDGE_DATA_DIR) {
-        return [path.resolve(process.env.PI_BRIDGE_DATA_DIR)];
-    }
-    const stateRoot = process.env.XDG_STATE_HOME ??
-        (process.env.HOME ? path.join(process.env.HOME, ".local", "state") : "");
-    return [
-        ...(stateRoot ? [path.join(stateRoot, "pi-subagent-bridge")] : []),
-        path.join(os.tmpdir(), "pi-subagent-bridge"),
-    ];
-}
-function prepareDataDir() {
-    const errors = [];
-    for (const candidate of dataDirCandidates()) {
-        try {
-            fs.mkdirSync(candidate, { recursive: true });
-            fs.accessSync(candidate, fs.constants.R_OK | fs.constants.W_OK);
-            return candidate;
-        }
-        catch (error) {
-            errors.push(`${candidate}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-    }
-    throw new Error(`No writable Pi bridge data directory found: ${errors.join("; ")}`);
 }
 function defaultAllowedRoot() {
     return os.homedir();

@@ -22,6 +22,7 @@ const requiredFiles = [
   ".agents/plugins/marketplace.json",
   "plugins/pi-subagent-bridge/.codex-plugin/plugin.json",
   "plugins/pi-subagent-bridge/.mcp.json",
+  "plugins/pi-subagent-bridge/hooks/hooks.json",
   "plugins/pi-subagent-bridge/server/dist/index.js",
   "plugins/pi-subagent-bridge/server/package-lock.json",
   "plugins/pi-subagent-bridge/skills/pi-subagent/SKILL.md",

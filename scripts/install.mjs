@@ -57,7 +57,7 @@ function install() {
   configurePluginRuntime();
   installMarketplace();
   console.log(
-    `pi-subagent-bridge: installed ${selector}. Start a new Codex thread to load it.`,
+    `pi-subagent-bridge: installed ${selector}. Start a new Codex thread and review the bundled completion hooks in /hooks.`,
   );
 }
 

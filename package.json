@@ -10,6 +10,7 @@
     ".agents/plugins/marketplace.json",
     "plugins/pi-subagent-bridge/.codex-plugin/plugin.json",
     "plugins/pi-subagent-bridge/.mcp.json",
+    "plugins/pi-subagent-bridge/hooks",
     "plugins/pi-subagent-bridge/server/dist",
     "plugins/pi-subagent-bridge/server/package.json",
     "plugins/pi-subagent-bridge/skills",
