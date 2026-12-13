@@ -2,12 +2,46 @@
 
 Codex plugin marketplace repo that exposes a bundled MCP stdio server for managing Pi coding-agent subprocesses.
 
-> Status: v0.4.0. Linux and macOS are supported; Windows has not yet been tested. Node.js 22+, Python 3, Git, Codex, and the `pi` CLI are required.
+> Status: v0.5.0. Linux and macOS are supported; Windows has not yet been tested. Node.js 22+, Python 3, Git, Codex, and the `pi` CLI are required.
+
+## What changed in this fork
+
+Based on [Relic-a/pi-subagent-bridge](https://github.com/Relic-a/pi-subagent-bridge), this fork adds event-driven completion and recovery for Codex.
+
+| Goal | Use |
+| --- | --- |
+| Continue other work while Pi runs | `pi_start` with `hook_notify: true`, then `pi_read_result` on notification |
+| Wait for the first of several tasks without hooks | `pi_wait_any` with the outstanding run IDs |
+| Restore files after an implementation timeout | `resume_from_run_id` with the original run ID |
+| Continue a conversation across worktrees | `session_id` with the latest Pi session ID |
+
+Connection errors and empty answers now produce `failed`. A valid response can still succeed with no file changes. Internal `.pi-bridge/` artifacts stay out of generated patches.
+
+## Codex completion hooks
+
+After installation, open `/hooks` in Codex and review the bundled PostToolUse and Stop commands. Trust the hooks before using this mode. Review again after updates when prompted. No edits to your global skills or hook configuration are needed.
+
+Prefer `pi_start` with `hook_notify: true` for tasks whose results belong in this turn. Continue other work while Pi runs. The background hook adds the run ID and terminal state to Codex context at a safe point. If Codex reaches Stop with outstanding work, the synchronous hook can wait and request continuation. Read each result with `pi_read_result` and verify the work. The hooks cannot restart a closed session.
+
+Example arguments for `pi_start` (replace the working directory with your project path)
+
+```json
+{
+  "agent": "implement",
+  "task": "Fix the failing parser test and run the parser suite.",
+  "working_directory": "/absolute/path/to/project",
+  "hook_notify": true
+}
+```
+
+The bridge writes status files and watches for filesystem events. The notification contains the run ID and state. Reading a terminal result via `pi_read_result`, `pi_wait` or `pi_wait_any` marks it handled. Stop requests at most one continuation per unread run in the originating Codex session.
+
+For detached work, omit `hook_notify`. For hosts without trusted hooks, use `pi_run`, `pi_wait` or `pi_wait_any`. The separate `notify_on_completion` option targets custom MCP clients.
 
 ## What It Provides
 
 - `pi_list_models`: searches Pi's structured RPC model catalog. Pass `query` for focused selection such as `gpt 5.5 reasoning`; the server does not scrape terminal-formatted output.
-- `pi_run`: preferred one-call delegation API. It starts Pi, waits internally, and returns structured result and workspace metadata.
+- `pi_run`: blocking one-call delegation API. It starts Pi, waits internally, and returns structured result and workspace metadata.
 - `pi_doctor`: checks the Pi executable, bridge state, allowed roots, and git availability.
 - `pi_start`: starts one `pi --mode rpc` subprocess per run and returns a stable `run_id` immediately. Pass `session_id` to continue a previous Pi session. By default, git-backed workspaces run in an isolated `git worktree`.
 - `pi_wait_any` blocks on 1–64 run IDs from this bridge. It returns one terminal result in the same shape as `pi_wait`. Remove that ID and repeat for the rest. A positive `timeout_ms` can return a running heartbeat. Zero or omission waits indefinitely. Cancelling the wait leaves the runs active.
@@ -19,7 +53,7 @@ Codex plugin marketplace repo that exposes a bundled MCP stdio server for managi
 - `pi_stop`: sends Pi's RPC abort command, waits for the grace period, then terminates the child process group if needed.
 - `pi_recent_tool_calls`: returns timestamped, ordered, sanitized `tool_execution_start` audit entries only.
 - `pi_get_run`: diagnostic state for recovery and debugging, including any Pi `session_id`.
-- `pi_read_result`: reads an already completed result after an interrupted wait connection, including any Pi `session_id`.
+- `pi_read_result`: reads a terminal result after a completion notice or interrupted wait, including any Pi `session_id`.
 - `pi_apply_changes`: conflict-checks and applies a completed isolated run's patch to the coordinator checkout. Pass `dry_run: true` to perform only the checks.
 - `pi_discard_workspace`: removes a completed run's isolated worktree and branch.
 
@@ -43,6 +77,8 @@ sandbox for untrusted repositories or tool implementations.
 ## Session Continuation
 
 `pi_start` accepts an optional `session_id`. When omitted, Pi creates a normal persistent session. The bridge captures session ids from Pi RPC responses/events and returns them from `pi_wait`, `pi_read_result`, and `pi_get_run`. Pass that value as `session_id` on a later `pi_start` to continue the same Pi conversation.
+
+Use the original working directory and agent profile. The bridge checks that the previous run has ended and its history file is unambiguous. In the same directory, Pi reuses the ID. When isolation changes directories, the bridge forks the history with `--fork` and returns a new session ID. Use that new ID for further follow-ups. Conversation continuation alone does not transfer edited files.
 
 ### Recovering timed-out work
 
@@ -70,31 +106,23 @@ Worktree results do not inline full diffs into MCP responses. Instead, `pi_start
 
 This lets the coordinator inspect changes with normal git commands, or apply the generated patch, without loading every changed line into the context window. In `auto` and `snapshot` modes, the worktree receives a private snapshot commit containing eligible coordinator changes; returned patches and `diff_command` show only the agent's changes after that snapshot.
 
-## Installation For Users
+## Install or update this fork
 
-Install the package globally. Its install hook registers the bundled marketplace and installs the Codex plugin:
-
-```bash
-npm install --global pi-subagent-bridge
-```
-
-If npm cannot run install scripts, finish setup explicitly with `pi-subagent-bridge install`. For a project-local package, use `npx pi-subagent-bridge install`.
-
-Confirm that `pi` is on your `PATH`, then start a new Codex thread so the bundled skill and MCP tools are loaded. Ask Codex to run `pi_doctor` to verify the installation.
-
-The installer reports the Pi executable it selected. If Pi is missing, install it with `npm install --global @earendil-works/pi-coding-agent` or set `PI_EXECUTABLE`, then rerun `pi-subagent-bridge install`.
-
-To update, install the latest npm release:
+Run these commands from a checkout of [DriftingStarry/pi-subagent-bridge](https://github.com/DriftingStarry/pi-subagent-bridge) with Node.js 22 or later. The local tarball includes this fork's hooks and skill. Installing the registry package by name can replace them with upstream code.
 
 ```bash
-npm install --global pi-subagent-bridge@latest
+npm ci
+npm install --global "./$(npm pack --silent)"
 ```
+
+The global install registers the local marketplace and enables the plugin. If lifecycle scripts were disabled, run `pi-subagent-bridge install` after rebuilding native dependencies. Start a new Codex thread, review the commands in `/hooks`, and run `pi_doctor`. If Pi is missing, install it with `npm install --global @earendil-works/pi-coding-agent` or set `PI_EXECUTABLE`.
 
 Do not install from `~/.codex/plugins/cache`; that directory is a local installed copy generated by Codex. The shareable package is this repository's marketplace layout:
 
 - `.agents/plugins/marketplace.json`
 - `plugins/pi-subagent-bridge/.codex-plugin/plugin.json`
 - `plugins/pi-subagent-bridge/.mcp.json`
+- `plugins/pi-subagent-bridge/hooks/`
 - `plugins/pi-subagent-bridge/skills/`
 - `plugins/pi-subagent-bridge/server/`
 
@@ -140,6 +168,7 @@ Environment variables:
 - `PI_BRIDGE_DATA_DIR`: SQLite state directory. Default: `$XDG_STATE_HOME/pi-subagent-bridge`, then `$HOME/.local/state/pi-subagent-bridge`, with the OS temporary directory as a fallback.
 - `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`: optional Pi state overrides. When the agent directory is unset, the bridge reuses an existing `$HOME/.pi/agent` (or the process account's home) so Pi authentication, providers, and models match the user's CLI; otherwise it falls back to `PI_BRIDGE_DATA_DIR/pi-agent`. Sessions default to `PI_BRIDGE_DATA_DIR/pi-agent/sessions` and remain separate from interactive Pi sessions.
 - `PI_BRIDGE_MAX_RUNTIME_MS`: default `1800000`.
+- `PI_BRIDGE_HOOK_TIMEOUT_SEC` bounds each hook wait (1–14400 seconds, default 14400). This does not extend the Pi runtime budget. If a hook expires, recover outstanding IDs with `pi_wait_any`. Both hooks and the MCP server must resolve the same state directory. Set overrides in the Codex launch environment, including `PI_BRIDGE_DATA_DIR` if configured.
 - `PI_BRIDGE_STOP_GRACE_MS`: default `5000`.
 - `PI_BRIDGE_MAX_TOOL_CALLS`: default `1000`.
 - `PI_BRIDGE_MAX_RUNS`: default `200`.
@@ -194,5 +223,5 @@ MIT. See [LICENSE](LICENSE).
 
 - If `pi_list_models` fails, confirm your Pi RPC model-list method matches `PI_RPC_MODEL_LIST_METHOD`.
 - If `pi_start` fails immediately, verify `PI_EXECUTABLE`, `PI_RPC_ARGS`, and `PI_ALLOWED_ROOTS`.
-- If a run times out, raise `PI_BRIDGE_MAX_RUNTIME_MS` or inspect `pi_get_run`.
+- If a run times out, keep the workspace and try `resume_from_run_id` for implementation tasks. For future runs, raise `PI_BRIDGE_MAX_RUNTIME_MS` or inspect `pi_get_run`.
 - If cancellation seems slow, lower `PI_BRIDGE_STOP_GRACE_MS`; the server escalates only after the grace period.
