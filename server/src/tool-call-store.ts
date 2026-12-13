@@ -125,6 +125,14 @@ export class ToolCallStore {
       });
   }
 
+  sessionRuns(id: string): RunRecord[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM runs WHERE session_id = ?")
+        .all(id) as DbRun[]
+    ).map(mapRun);
+  }
+
   getRun(runId: string): RunRecord | undefined {
     const row = this.db
       .prepare("SELECT * FROM runs WHERE run_id = ?")

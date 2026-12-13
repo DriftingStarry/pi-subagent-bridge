@@ -1102,41 +1102,51 @@ index 0000000..6b1b0b1
     expect(prompt).toContain("User task:\nimplement the requested change");
   });
 
-  it("accepts and returns an explicit session_id", async () => {
-    const started = await manager.start({
-      task: "explicit session",
-      working_directory: tmp,
-      session_id: "my-custom-session",
-    });
-    const result = await manager.wait(started.run_id);
-    expect(result.session_id).toBe("my-custom-session");
-    const diag = manager.getRun(started.run_id);
-    expect(diag.session_id).toBe("my-custom-session");
-    expect(manager.readResult(started.run_id).session_id).toBe(
-      "my-custom-session",
-    );
+  it("rejects unknown session IDs", async () => {
+    await expect(
+      manager.start({
+        task: "resume",
+        working_directory: tmp,
+        session_id: "unknown",
+      }),
+    ).rejects.toThrow(/SESSION_SCOPE/);
   });
-
-  it("continues explicit sessions with Pi's exact session-id flag", async () => {
-    const argsFile = path.join(tmp, "resume-args.jsonl");
-    process.env.FAKE_PI_ARGS_FILE = argsFile;
-    const { run_id } = await manager.start({
-      task: "explicit session args",
-      working_directory: tmp,
-      session_id: "my-custom-session",
-    });
-    await manager.wait(run_id);
-
-    const [args] = fs
-      .readFileSync(argsFile, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as string[]);
-    expect(args).toContain("--session-id");
-    expect(args).toContain("my-custom-session");
-    expect(args).not.toContain("--no-session");
-  });
-
+  it.each(["direct", "worktree"] as const)(
+    "continues a known session in %s mode",
+    async (workspace_mode) => {
+      if (workspace_mode === "worktree") initGitRepo(tmp);
+      const sessionDir = path.join(tmp, "sessions");
+      const argsFile = path.join(tmp, "args.jsonl");
+      process.env.FAKE_PI_SESSION_DIR = sessionDir;
+      process.env.FAKE_PI_SUPPRESS_SESSION_RPC = "1";
+      process.env.FAKE_PI_ARGS_FILE = argsFile;
+      await manager.shutdown();
+      makeManager(undefined, { piSessionDir: sessionDir });
+      const input = { task: "start", working_directory: tmp, workspace_mode };
+      const first = await manager.wait((await manager.start(input)).run_id);
+      expect(first.session_id).toBeTruthy();
+      const next = { ...input, task: "continue", session_id: first.session_id };
+      await expect(manager.start({ ...next, agent: "review" })).rejects.toThrow(
+        /SESSION_SCOPE/,
+      );
+      const result = await manager.wait((await manager.start(next)).run_id);
+      const args = JSON.parse(
+        fs.readFileSync(argsFile, "utf8").trim().split("\n").at(-1)!,
+      ) as string[];
+      expect(args).toContain("--session-id");
+      expect(args[args.indexOf("--session-id") + 1]).toBe(result.session_id);
+      if (workspace_mode === "worktree") {
+        expect(args).toContain("--fork");
+        expect(args[args.indexOf("--fork") + 1]).toContain(
+          first.session_id + ".jsonl",
+        );
+        expect(result.session_id).not.toBe(first.session_id);
+      } else {
+        expect(args).not.toContain("--fork");
+        expect(result.session_id).toBe(first.session_id);
+      }
+    },
+  );
   it.each([
     {
       agent: "explore" as const,

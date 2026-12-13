@@ -83,6 +83,8 @@ def maybe_write_session_file():
     os.makedirs(project_dir, exist_ok=True)
     file_name = f"2026-06-12T20-00-00-000Z_{session_id}.jsonl"
     with open(os.path.join(project_dir, file_name), "a", encoding="utf-8") as fh:
+        if fh.tell() == 0:
+            fh.write(json.dumps({"type": "session", "id": session_id, "cwd": os.getcwd()}) + "\n")
         fh.write(json.dumps({"type": "message"}) + "\n")
 
 

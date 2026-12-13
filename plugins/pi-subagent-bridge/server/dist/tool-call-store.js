@@ -93,6 +93,11 @@ export class ToolCallStore {
             workspace_json: workspace ? JSON.stringify(workspace) : null,
         });
     }
+    sessionRuns(id) {
+        return this.db
+            .prepare("SELECT * FROM runs WHERE session_id = ?")
+            .all(id).map(mapRun);
+    }
     getRun(runId) {
         const row = this.db
             .prepare("SELECT * FROM runs WHERE run_id = ?")

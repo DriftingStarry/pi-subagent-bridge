@@ -55,6 +55,9 @@ export class RunManager {
             thinking_level: input.thinking_level ?? profile?.model_defaults?.thinking_level,
             workspace_mode: profile?.workspace_mode ?? input.workspace_mode,
         };
+        const source = input.session_id
+            ? this.resolveSession(input.session_id, cwd, input.agent)
+            : undefined;
         const runId = crypto.randomUUID();
         const workspace = resumeSource
             ? this.prepareResumeWorkspace(resumeSource, runId, cwd)
@@ -71,13 +74,14 @@ export class RunManager {
                 resolve(result);
             };
         });
-        const sessionId = input.session_id;
+        const forkPath = source && source.cwd !== agentCwd ? source.file : undefined;
+        const sessionId = forkPath ? crypto.randomUUID() : input.session_id;
         const sessionSnapshot = sessionId
             ? undefined
             : snapshotSessionFiles(this.sessionDirsFor(agentCwd));
         const client = new PiRpcClient({
             executable: this.options.piExecutable,
-            args: this.argsFor(effectiveInput, profile),
+            args: this.argsFor({ ...effectiveInput, session_id: sessionId }, profile, forkPath),
             cwd: agentCwd,
             env: this.options.piEnv,
             onEvent: (event) => this.handleEvent(runId, event),
@@ -1150,10 +1154,44 @@ ${task}`;
     clientFor(run) {
         return run.client;
     }
-    argsFor(input, profile) {
+    resolveSession(id, cwd, agent) {
+        const records = this.options.store.sessionRuns(id);
+        if (!records.length ||
+            records.some((r) => r.working_directory !== cwd || r.agent !== agent))
+            throw new Error("SESSION_SCOPE: unknown session or mismatched working_directory/agent");
+        if (records.some((r) => !TERMINAL_STATES.has(r.state)))
+            throw new Error("SESSION_BUSY: wait for the prior run");
+        const dirs = new Set(records.map((r) => r.workspace?.agent_working_directory));
+        const files = [
+            ...new Set([...dirs]
+                .filter((dir) => !!dir)
+                .flatMap((dir) => this.sessionDirsFor(dir))),
+        ]
+            .flatMap(sessionFiles)
+            .filter((f) => sessionIdFromPath(f.path) === id);
+        if (files.length !== 1 || !dirs.size)
+            throw new Error("SESSION_SOURCE: missing or ambiguous Pi history");
+        const file = files[0].path;
+        const fd = fs.openSync(file, "r");
+        try {
+            const buffer = Buffer.alloc(16384);
+            const header = JSON.parse(buffer.toString("utf8", 0, fs.readSync(fd, buffer)).split("\n", 1)[0]);
+            if (header.type !== "session" ||
+                header.id !== id ||
+                !dirs.has(header.cwd))
+                throw new Error("SESSION_SOURCE: invalid Pi session header");
+            return { file, cwd: header.cwd };
+        }
+        finally {
+            fs.closeSync(fd);
+        }
+    }
+    argsFor(input, profile, forkPath) {
         const args = [...(this.options.piArgs ?? [])];
         if (profile)
             args.push(...profile.tool_args);
+        if (forkPath)
+            args.push("--fork", forkPath);
         if (input.session_id) {
             args.push(this.options.sessionIdFlag ?? "--session-id", input.session_id);
         }
