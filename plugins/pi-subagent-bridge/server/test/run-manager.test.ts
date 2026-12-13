@@ -16,6 +16,26 @@ function execGit(cwd: string, args: string[]) {
   execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
 }
 
+function initGitRepo(
+  dir: string,
+  files: Record<string, string> = { "tracked.txt": "base\n" },
+) {
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+  execGit(dir, ["init"]);
+  execGit(dir, ["add", ...Object.keys(files)]);
+  execGit(dir, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.com",
+    "commit",
+    "-m",
+    "base",
+  ]);
+}
+
 async function waitForReadableResult(runId: string, timeoutMs = 1000) {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown;
@@ -113,6 +133,7 @@ describe("RunManager", () => {
     delete process.env.FAKE_PI_EXIT_ON_PROMPT;
     delete process.env.FAKE_PI_DELAY_MS;
     delete process.env.FAKE_PI_END_BEFORE_STEER_RESPONSE;
+    delete process.env.FAKE_PI_AGENT_END_MODE;
   });
 
   it("returns from start before fake agent completes and wait resolves on agent_end", async () => {
@@ -155,6 +176,158 @@ describe("RunManager", () => {
     ).rejects.toThrow(/RUN_CONCURRENCY_LIMIT/);
     await manager.stop(first.run_id);
     await manager.wait(first.run_id);
+  });
+
+  it("emits one terminal event with only run_id and state after the result is readable", async () => {
+    await manager.shutdown();
+    const events: Array<{ run_id: string; state: string }> = [];
+    let snapshot: ReturnType<RunManager["readResult"]> | undefined;
+    makeManager(undefined, {
+      onTerminal: (event) => {
+        events.push(event);
+        snapshot = manager.readResult(event.run_id);
+      },
+    });
+    const { run_id } = await manager.start({
+      task: "notify once",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const result = await manager.wait(run_id);
+    expect(result.state).toBe("completed");
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual({ run_id, state: "completed" });
+    expect(Object.keys(events[0]).sort()).toEqual(["run_id", "state"]);
+    expect(snapshot?.run_id).toBe(run_id);
+    expect(snapshot?.workspace).toBeDefined();
+  });
+
+  it("keeps runs usable when terminal listeners throw", async () => {
+    await manager.shutdown();
+    makeManager(undefined, {
+      onTerminal: () => {
+        throw new Error("terminal listener boom");
+      },
+    });
+    const { run_id } = await manager.start({
+      task: "listener failure",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const unsubscribe = manager.subscribeCompletion(run_id, () => {
+      throw new Error("completion listener boom");
+    });
+    const result = await manager.wait(run_id);
+    expect(result.state).toBe("completed");
+    expect(manager.readResult(run_id).final_answer).toBe("fake final answer");
+    unsubscribe();
+  });
+
+  it("wait_any returns an already completed run immediately", async () => {
+    const { run_id } = await manager.start({
+      task: "already complete",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    await manager.wait(run_id);
+    const startedAt = Date.now();
+    const result = await manager.waitAny([run_id], 5000);
+    expect(result).toMatchObject({
+      run_id,
+      state: "completed",
+      final_answer: "fake final answer",
+    });
+    expect(Date.now() - startedAt).toBeLessThan(250);
+  });
+
+  it("wait_any blocks on terminal events and returns the first finished run", async () => {
+    process.env.FAKE_PI_DELAY_MS = "400";
+    const first = await manager.start({
+      task: "first to finish",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const second = await manager.start({
+      task: "second to finish",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    expect(["starting", "running"]).toContain(
+      manager.getRun(first.run_id).state,
+    );
+    const result = await manager.waitAny([first.run_id, second.run_id]);
+    expect([first.run_id, second.run_id]).toContain(result.run_id);
+    expect(result.state).toBe("completed");
+  });
+
+  it("wait_any returns a running heartbeat on timeout and stays reusable", async () => {
+    process.env.FAKE_PI_DELAY_MS = "400";
+    const { run_id } = await manager.start({
+      task: "slow run",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const pending = manager.waitAny([run_id], 0, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(manager["completionListeners"].size).toBe(0);
+    const heartbeat = await manager.waitAny([run_id], 100);
+    expect(heartbeat.state).toBe("running");
+    expect(heartbeat.run_id).toBe(run_id);
+    expect(heartbeat.final_answer).toBe("");
+    expect(Date.now() - startedAt).toBeLessThan(350);
+    const completed = await manager.waitAny([run_id], 5000);
+    expect(completed.state).toBe("completed");
+  });
+
+  it("wait_any rejects unknown run ids", async () => {
+    await expect(
+      manager.waitAny(["00000000-0000-4000-8000-000000000000"]),
+    ).rejects.toThrow(/Unknown run_id/);
+  });
+
+  it("emits terminal events for failed and stopped runs", async () => {
+    await manager.shutdown();
+    const events: Array<{ run_id: string; state: string }> = [];
+    makeManager(undefined, { onTerminal: (event) => events.push(event) });
+    process.env.FAKE_PI_EXIT_ON_PROMPT = "1";
+    const failed = await manager.start({
+      task: "fail me",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    expect((await manager.wait(failed.run_id)).state).toBe("failed");
+    delete process.env.FAKE_PI_EXIT_ON_PROMPT;
+    const stopped = await manager.start({
+      task: "stop me",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    await manager.stop(stopped.run_id);
+    expect((await manager.wait(stopped.run_id)).state).toBe("stopped");
+    expect(events).toEqual([
+      { run_id: failed.run_id, state: "failed" },
+      { run_id: stopped.run_id, state: "stopped" },
+    ]);
+  });
+
+  it("emits a timed out terminal event", async () => {
+    await manager.shutdown();
+    const events: Array<{ run_id: string; state: string }> = [];
+    makeManager(undefined, {
+      maxRuntimeMs: 100,
+      onTerminal: (event) => events.push(event),
+    });
+    process.env.FAKE_PI_DELAY_MS = "5000";
+    const { run_id } = await manager.start({
+      task: "time out",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    expect((await manager.wait(run_id)).state).toBe("timed_out");
+    expect(events).toEqual([{ run_id, state: "timed_out" }]);
   });
 
   it("interrupted wait does not stop the agent", async () => {
@@ -333,6 +506,106 @@ describe("RunManager", () => {
       state: "failed",
       error: expect.stringMatching(/stderr: intentional Pi prompt failure/),
     });
+  });
+
+  it("fails a real connection error and then succeeds on retry", async () => {
+    await manager.shutdown();
+    makeManager(undefined, {
+      piExecutable: path.join(tmp, "missing-pi-executable"),
+    });
+    const first = await manager.start({
+      task: "connect to a missing Pi",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const failed = await manager.wait(first.run_id);
+    expect(failed.state).toBe("failed");
+    expect(failed.error).toMatch(/Pi start failed|not accepting input|ENOENT/);
+
+    await manager.shutdown();
+    makeManager();
+    const retried = await manager.start({
+      task: "retry succeeds",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    await expect(manager.wait(retried.run_id)).resolves.toMatchObject({
+      state: "completed",
+      final_answer: "fake final answer",
+    });
+  });
+
+  it("fails agent_end with a retryable provider error, redacted and length bounded", async () => {
+    process.env.FAKE_PI_AGENT_END_MODE = "error";
+    const started = await manager.start({
+      task: "provider errors",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const failed = await manager.wait(started.run_id);
+
+    expect(failed.state).toBe("failed");
+    expect(failed.final_answer).toBe("");
+    expect(failed.error).toMatch(/provider failed/);
+    expect(failed.error).toContain("[REDACTED]");
+    expect(failed.error).not.toContain("sk-AAAA");
+    expect(failed.error!.length).toBeLessThanOrEqual(1000);
+
+    delete process.env.FAKE_PI_AGENT_END_MODE;
+    const retried = await manager.start({
+      task: "provider retry succeeds",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    await expect(manager.wait(retried.run_id)).resolves.toMatchObject({
+      state: "completed",
+      final_answer: "fake final answer",
+    });
+  });
+
+  it("fails an aborted last assistant without recovering an older answer", async () => {
+    process.env.FAKE_PI_AGENT_END_MODE = "aborted-old-answer";
+    const started = await manager.start({
+      task: "aborted turn",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const failed = await manager.wait(started.run_id);
+
+    expect(failed.state).toBe("failed");
+    expect(failed.final_answer).toBe("");
+    expect(failed.final_answer).not.toContain("stale old answer");
+    expect(failed.error).toMatch(/aborted/);
+  });
+
+  it("fails closed on an agent_end without valid answer text", async () => {
+    process.env.FAKE_PI_AGENT_END_MODE = "empty";
+    const started = await manager.start({
+      task: "empty answer",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const failed = await manager.wait(started.run_id);
+
+    expect(failed.state).toBe("failed");
+    expect(failed.final_answer).toBe("");
+    expect(failed.error).toMatch(/PI_EMPTY_FINAL_ANSWER/);
+  });
+
+  it("fails agent_end when only the top-level error is present", async () => {
+    process.env.FAKE_PI_AGENT_END_MODE = "top-error";
+    const started = await manager.start({
+      task: "top level error",
+      working_directory: tmp,
+      workspace_mode: "direct",
+    });
+    const failed = await manager.wait(started.run_id);
+
+    expect(failed.state).toBe("failed");
+    expect(failed.final_answer).toBe("");
+    expect(failed.error).toMatch(/top-level failure/);
+    expect(failed.error).toContain("[REDACTED]");
+    expect(failed.error!.length).toBeLessThanOrEqual(1000);
   });
 
   it("timeout limit works", async () => {
@@ -534,6 +807,238 @@ describe("RunManager", () => {
     expect(fs.readFileSync(path.join(tmp, "tracked.txt"), "utf8")).toBe(
       "coordinator edit\n",
     );
+  });
+
+  it("resumes a timed-out implement run in a new worktree and returns the combined patch", async () => {
+    initGitRepo(tmp);
+    await manager.shutdown();
+    makeManager(undefined, { maxRuntimeMs: 250 });
+    const source = await manager.start({
+      agent: "implement",
+      task: "write workspace files never finish",
+      working_directory: tmp,
+    });
+    const sourceResult = await manager.wait(source.run_id);
+    expect(sourceResult.state).toBe("timed_out");
+    const sourceWorkspace = sourceResult.workspace!;
+    const sourcePatchBefore = fs.readFileSync(
+      sourceWorkspace.patch_path!,
+      "utf8",
+    );
+    expect(sourcePatchBefore).toContain("pi edit");
+    expect(sourcePatchBefore).not.toContain(".pi-bridge/");
+    // Older bridge versions embedded internal artifact files in changes.patch.
+    // Resume must filter that legacy section instead of restoring it.
+    const withLegacyArtifact = `${sourcePatchBefore}diff --git a/.pi-bridge/legacy-only.txt b/.pi-bridge/legacy-only.txt
+new file mode 100644
+index 0000000..6b1b0b1
+--- /dev/null
++++ b/.pi-bridge/legacy-only.txt
+@@ -0,0 +1 @@
++legacy internal artifact
+`;
+    fs.writeFileSync(sourceWorkspace.patch_path!, withLegacyArtifact);
+    expect(fs.existsSync(sourceWorkspace.worktree_path!)).toBe(true);
+
+    await manager.shutdown();
+    makeManager();
+    const resumed = await manager.start({
+      agent: "implement",
+      task: "write workspace files",
+      working_directory: tmp,
+      resume_from_run_id: source.run_id,
+    });
+    expect(resumed.workspace.worktree_path).not.toBe(
+      sourceWorkspace.worktree_path,
+    );
+    expect(resumed.workspace.resumed_from_run_id).toBe(source.run_id);
+    expect(resumed.workspace.resumed_base_commit).toBe(
+      sourceWorkspace.base_commit,
+    );
+    expect(resumed.workspace.agent_working_directory).not.toBe(
+      sourceWorkspace.agent_working_directory,
+    );
+    expect(
+      fs.existsSync(
+        path.join(
+          resumed.workspace.worktree_path!,
+          ".pi-bridge",
+          "legacy-only.txt",
+        ),
+      ),
+    ).toBe(false);
+
+    const result = await manager.wait(resumed.run_id);
+    expect(result.state).toBe("completed");
+    expect(result.workspace?.patch_path).not.toBe(sourceWorkspace.patch_path);
+    const combined = fs.readFileSync(result.workspace!.patch_path!, "utf8");
+    expect((combined.match(/^\+pi edit$/gm) ?? []).length).toBe(2);
+    expect(combined).toContain("new-file.txt");
+    expect(combined).not.toContain(".pi-bridge/");
+    expect(result.workspace?.changed_files).toEqual(
+      expect.arrayContaining(["tracked.txt", "new-file.txt"]),
+    );
+    expect(result.session_id).toBeDefined();
+    expect(result.session_id).not.toBe(sourceResult.session_id);
+
+    expect(fs.existsSync(sourceWorkspace.worktree_path!)).toBe(true);
+    expect(fs.readFileSync(sourceWorkspace.patch_path!, "utf8")).toBe(
+      withLegacyArtifact,
+    );
+
+    expect(manager.applyChanges(resumed.run_id, true)).toMatchObject({
+      applied: false,
+    });
+    expect(manager.applyChanges(resumed.run_id)).toMatchObject({
+      applied: true,
+      changed_files: expect.arrayContaining(["tracked.txt", "new-file.txt"]),
+    });
+    expect(fs.readFileSync(path.join(tmp, "tracked.txt"), "utf8")).toBe(
+      "base\npi edit\npi edit\n",
+    );
+    expect(fs.readFileSync(path.join(tmp, "new-file.txt"), "utf8")).toBe(
+      "new from pi\n",
+    );
+    expect(fs.existsSync(sourceWorkspace.worktree_path!)).toBe(true);
+  });
+
+  it("rejects unsafe or incomplete resume sources without starting from scratch", async () => {
+    initGitRepo(tmp);
+    await manager.shutdown();
+    makeManager(undefined, { maxRuntimeMs: 250 });
+    const source = await manager.start({
+      agent: "implement",
+      task: "write workspace files never finish",
+      working_directory: tmp,
+    });
+    const sourceResult = await manager.wait(source.run_id);
+    expect(sourceResult.state).toBe("timed_out");
+    const sourcePatch = sourceResult.workspace!.patch_path!;
+    const worktreesBefore = execFileSync("git", ["worktree", "list"], {
+      cwd: tmp,
+      encoding: "utf8",
+    });
+
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "mixed session",
+        working_directory: tmp,
+        session_id: "existing-session",
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_SESSION_ID_CONFLICT/);
+
+    await expect(
+      manager.start({
+        agent: "review",
+        task: "wrong role",
+        working_directory: tmp,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_AGENT_MUST_BE_IMPLEMENT/);
+
+    const otherCwd = path.join(tmp, "other-cwd");
+    fs.mkdirSync(otherCwd);
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "wrong cwd",
+        working_directory: otherCwd,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_WORKING_DIRECTORY_MISMATCH/);
+
+    const movedPatch = `${sourcePatch}.moved`;
+    fs.renameSync(sourcePatch, movedPatch);
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "missing patch",
+        working_directory: tmp,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_PATCH_MISSING/);
+    fs.renameSync(movedPatch, sourcePatch);
+
+    const originalPatch = fs.readFileSync(sourcePatch, "utf8");
+    fs.writeFileSync(sourcePatch, "");
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "empty patch",
+        working_directory: tmp,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_PATCH_EMPTY/);
+    fs.writeFileSync(
+      sourcePatch,
+      [
+        "diff --git a/tracked.txt b/tracked.txt",
+        "--- a/tracked.txt",
+        "+++ b/tracked.txt",
+        "@@ -1,1 +1,2 @@",
+        "-this context does not exist",
+        "+replaced",
+        "",
+      ].join("\n"),
+    );
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "conflicting patch",
+        working_directory: tmp,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_PATCH_CONFLICT/);
+    fs.writeFileSync(sourcePatch, originalPatch);
+
+    const worktreesAfter = execFileSync("git", ["worktree", "list"], {
+      cwd: tmp,
+      encoding: "utf8",
+    });
+    expect(worktreesAfter).toBe(worktreesBefore);
+
+    fs.writeFileSync(path.join(tmp, "advance.txt"), "next baseline\n");
+    execGit(tmp, ["add", "advance.txt"]);
+    execGit(tmp, [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "advance",
+    ]);
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "changed baseline",
+        working_directory: tmp,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_BASELINE_CHANGED/);
+  });
+
+  it("rejects resuming a run that did not time out", async () => {
+    initGitRepo(tmp);
+    const source = await manager.start({
+      agent: "implement",
+      task: "audit completed run",
+      working_directory: tmp,
+    });
+    await expect(manager.wait(source.run_id)).resolves.toHaveProperty(
+      "state",
+      "completed",
+    );
+    await expect(
+      manager.start({
+        agent: "implement",
+        task: "resume completed",
+        working_directory: tmp,
+        resume_from_run_id: source.run_id,
+      }),
+    ).rejects.toThrow(/RESUME_SOURCE_NOT_TIMED_OUT/);
   });
 
   it("checks and applies an isolated run patch, then discards its worktree", async () => {

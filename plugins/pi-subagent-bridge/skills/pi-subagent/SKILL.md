@@ -52,10 +52,13 @@ not as an operating-system sandbox for untrusted repositories.
 - Before calling `pi_steer`, call `pi_get_run_status` and confirm the run is `running`. A steer acknowledgement confirms that Pi accepted the RPC request; inspect later status/events or the final result to verify that the agent acted on it.
 - Use `pi_get_run_events` only when the bounded status snapshot does not show enough context to decide whether or how to steer.
 - Use `pi_wait`, `pi_read_result`, or `pi_get_run` to retrieve the run's `session_id`. Pass that `session_id` to a subsequent `pi_start` to continue the conversation.
+- For concurrent runs, block with `pi_wait_any` on the outstanding IDs. Remove each terminal ID. Keep transport heartbeats inside one tool invocation. In a functions.exec host with notify(), send a compact notice with run_id and state on completion while doing other work, then collect the result from that cell. When idle, use a long functions.wait yield (e.g. 600000 ms). Avoid short status checks. Keep the turn open.
+- Only set pi_start notify_on_completion=true for clients handling notifications/pi/run_completed. Use pi_read_result on receipt.
 - For an advanced `pi_start` run, call `pi_wait` with `timeout_ms: 100000` to receive a progress heartbeat before the MCP transport timeout. Continue only when a heartbeat is returned.
 - A heartbeat response includes `{"state": "running", "progress": {"elapsed_ms": ..., "tool_calls_count": ...}}`. Do not treat this as a terminal result.
 - Omit `timeout_ms` or set it to 0 to block until the run completes (only suitable when the MCP transport timeout is very high).
 - Use `pi_read_result` only when the original wait connection was interrupted after the Pi run completed.
+- After an implement timeout, preserve the source workspace. To finish saved changes, use resume_from_run_id with the same working_directory and agent, describe remaining work and omit session_id. Verify the combined patch before discarding either workspace. If recovery fails, inspect the original patch before considering a restart.
 - Use `pi_get_run` for diagnostics and recovery only. It also exposes the `session_id` for the run.
 - Prefer `workspace_mode: auto`; git repositories use isolated snapshot worktrees that include current tracked and untracked coordinator changes while returning only Pi's delta.
 - Use `workspace_mode: direct` only when isolation is unavailable or the user explicitly wants Pi to edit the primary checkout.

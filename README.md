@@ -10,6 +10,8 @@ Codex plugin marketplace repo that exposes a bundled MCP stdio server for managi
 - `pi_run`: preferred one-call delegation API. It starts Pi, waits internally, and returns structured result and workspace metadata.
 - `pi_doctor`: checks the Pi executable, bridge state, allowed roots, and git availability.
 - `pi_start`: starts one `pi --mode rpc` subprocess per run and returns a stable `run_id` immediately. Pass `session_id` to continue a previous Pi session. By default, git-backed workspaces run in an isolated `git worktree`.
+- `pi_wait_any` blocks on 1–64 run IDs from this bridge. It returns one terminal result in the same shape as `pi_wait`. Remove that ID and repeat for the rest. A positive `timeout_ms` can return a running heartbeat. Zero or omission waits indefinitely. Cancelling the wait leaves the runs active.
+- With `notify_on_completion: true`, `pi_start` sends a best-effort MCP notification on the same connection after the result is available. Subscribe before starting. For example, `{"jsonrpc":"2.0","method":"notifications/pi/run_completed","params":{"run_id":"…","state":"completed"}}`. Fetch the result with `pi_read_result`. Clients may ignore custom notifications. This cannot guarantee waking an ended Codex turn.
 - `pi_wait`: waits for a run to reach `completed`, `failed`, `stopped`, or `timed_out`, plus any Pi `session_id` and compact workspace change references. When `timeout_ms` is provided, it may instead return a non-terminal heartbeat with `progress.elapsed_ms` and `progress.tool_calls_count`; call `pi_wait` again with the same `run_id` to continue waiting.
 - `pi_get_run_status`: returns a bounded activity snapshot for deciding whether and how to steer a run.
 - `pi_get_run_events`: returns a sanitized cursor-based event feed when the status snapshot is insufficient.
@@ -41,6 +43,12 @@ sandbox for untrusted repositories or tool implementations.
 ## Session Continuation
 
 `pi_start` accepts an optional `session_id`. When omitted, Pi creates a normal persistent session. The bridge captures session ids from Pi RPC responses/events and returns them from `pi_wait`, `pi_read_result`, and `pi_get_run`. Pass that value as `session_id` on a later `pi_start` to continue the same Pi conversation.
+
+### Recovering timed-out work
+
+For a timed-out `implement` run, pass `resume_from_run_id` to `pi_start` or `pi_run` together with the same working directory, agent and a task describing the remaining work. Keep the original workspace until verification. The bridge checks the repository HEAD and applies the saved patch in a fresh isolated worktree. Missing, empty or conflicting patches fail the request. The new session starts with the restored files and a new runtime budget. Its patch includes both rounds. Conversation history is separate, so omit `session_id`.
+
+An assistant error, unexpected abort or empty final answer yields `failed`. A valid answer can succeed without file changes. Inspect the workspace before retrying.
 
 ## Workspace Isolation
 

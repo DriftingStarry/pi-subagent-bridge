@@ -23,11 +23,17 @@ const StartSchema = z.object({
   model_id: z.string().optional(),
   thinking_level: z.string().optional(),
   session_id: z.string().optional(),
+  resume_from_run_id: z.string().uuid().optional(),
   workspace_mode: z
     .enum(["auto", "snapshot", "clean_head", "worktree", "direct"])
     .optional(),
+  notify_on_completion: z.boolean().optional(),
 });
 const RunIdSchema = z.object({ run_id: z.string().uuid() });
+const WaitAnySchema = z.object({
+  run_ids: z.array(z.string().uuid()).min(1).max(64),
+  timeout_ms: z.number().int().min(0).optional(),
+});
 const RecentSchema = z.object({
   run_id: z.string().uuid().optional(),
   limit: z.number().int().min(1).max(500).optional(),
@@ -113,6 +119,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           model_id: { type: "string" },
           thinking_level: { type: "string" },
           session_id: { type: "string" },
+          resume_from_run_id: {
+            type: "string",
+            format: "uuid",
+            description:
+              "Resume a timed-out agent=implement run from the same working_directory and git HEAD. The original patch is restored in a new isolated worktree under a fresh session; the original worktree is left untouched.",
+          },
           workspace_mode: {
             type: "string",
             enum: ["auto", "snapshot", "clean_head", "worktree", "direct"],
@@ -174,13 +186,24 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           session_id: {
             type: "string",
             description:
-              "Optional Pi session ID to continue. When absent Pi creates a new persistent session and returns its ID in diagnostics and results.",
+              "Optional Pi session ID to continue. When absent Pi creates a new persistent session and returns its ID in diagnostics and results. Cannot be combined with resume_from_run_id.",
+          },
+          resume_from_run_id: {
+            type: "string",
+            format: "uuid",
+            description:
+              "Resume a timed-out agent=implement run from the same working_directory and git HEAD. The original patch is restored in a new isolated worktree under a fresh session; the original worktree is left untouched. Returns a combined two-round patch.",
           },
           workspace_mode: {
             type: "string",
             enum: ["auto", "snapshot", "clean_head", "worktree", "direct"],
             description:
               "Workspace isolation mode. Default auto uses an isolated git worktree when working_directory is in a git repo and returns compact diff/status references instead of inline patches.",
+          },
+          notify_on_completion: {
+            type: "boolean",
+            description:
+              "When true, send one notifications/pi/run_completed MCP notification to this connection after the run reaches a terminal state. The payload contains only run_id and state, never the final answer. Defaults to false.",
           },
         },
         additionalProperties: false,
@@ -244,6 +267,31 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       outputSchema: runResultSchema(),
       annotations: standardAnnotations("Wait for Pi run", true),
+    },
+    {
+      name: "pi_wait_any",
+      description:
+        "Wait for any of up to 64 Pi runs to reach a terminal state using completion events instead of polling. Already-finished runs return immediately. When timeout_ms is set and no run finishes in time, returns only a running heartbeat for one pending run_id.",
+      inputSchema: {
+        type: "object",
+        required: ["run_ids"],
+        properties: {
+          run_ids: {
+            type: "array",
+            items: { type: "string", format: "uuid" },
+            minItems: 1,
+            maxItems: 64,
+          },
+          timeout_ms: {
+            type: "number",
+            description:
+              "Maximum milliseconds to wait before returning a running heartbeat for one pending run. Omit or set to zero to block until any listed run completes.",
+          },
+        },
+        additionalProperties: false,
+      },
+      outputSchema: runResultSchema(),
+      annotations: standardAnnotations("Wait for any Pi run", true),
     },
     {
       name: "pi_apply_changes",
@@ -386,12 +434,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const { name, arguments: args } = request.params;
   try {
     switch (name) {
       case "pi_run": {
-        const started = await manager.start(StartSchema.parse(args ?? {}));
+        const { notify_on_completion: _notifyOnCompletion, ...startInput } =
+          StartSchema.parse(args ?? {});
+        const started = await manager.start(startInput);
         return jsonResult(await manager.wait(started.run_id));
       }
       case "pi_list_models":
@@ -410,8 +460,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ModelsSchema.parse(args ?? {}).query,
           ),
         );
-      case "pi_start":
-        return jsonResult(await manager.start(StartSchema.parse(args ?? {})));
+      case "pi_start": {
+        const { notify_on_completion: notifyOnCompletion, ...startInput } =
+          StartSchema.parse(args ?? {});
+        const started = await manager.start(startInput);
+        if (notifyOnCompletion) {
+          const sendNotification = extra.sendNotification;
+          manager.subscribeCompletion(started.run_id, (event) => {
+            void sendNotification({
+              method: "notifications/pi/run_completed",
+              params: { run_id: event.run_id, state: event.state },
+            }).catch(() => undefined);
+          });
+        }
+        return jsonResult(started);
+      }
       case "pi_doctor":
         return jsonResult(await doctor());
       case "pi_wait": {
@@ -423,6 +486,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           .parse(args ?? {});
         return jsonResult(
           await manager.wait(waitArgs.run_id, waitArgs.timeout_ms),
+        );
+      }
+      case "pi_wait_any": {
+        const waitArgs = WaitAnySchema.parse(args ?? {});
+        return jsonResult(
+          await manager.waitAny(
+            waitArgs.run_ids,
+            waitArgs.timeout_ms,
+            extra.signal,
+          ),
         );
       }
       case "pi_get_run_status":

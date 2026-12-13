@@ -13,6 +13,11 @@ export type RunState =
 
 export type TerminalState = "completed" | "failed" | "stopped" | "timed_out";
 
+export interface TerminalRunEvent {
+  run_id: string;
+  state: TerminalState;
+}
+
 export interface WaitProgress {
   elapsed_ms: number;
   tool_calls_count: number;
@@ -36,6 +41,7 @@ export interface StartRunInput {
   model_id?: string;
   thinking_level?: string;
   session_id?: string;
+  resume_from_run_id?: string;
   workspace_mode?: "auto" | "snapshot" | "clean_head" | "worktree" | "direct";
 }
 
@@ -62,6 +68,9 @@ export interface RunWorkspace {
   untracked_files?: string[];
   has_changes?: boolean;
   setup_error?: string;
+  resumed_from_run_id?: string;
+  resumed_patch_path?: string;
+  resumed_base_commit?: string;
 }
 
 export interface RunResult {

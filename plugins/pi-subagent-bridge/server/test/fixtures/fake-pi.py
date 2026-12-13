@@ -86,22 +86,72 @@ def maybe_write_session_file():
         fh.write(json.dumps({"type": "message"}) + "\n")
 
 
+def agent_end_payload():
+    mode = os.environ.get("FAKE_PI_AGENT_END_MODE", "")
+    secret = "sk-" + ("A" * 3000)
+    if mode == "error":
+        return {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [],
+                    "stopReason": "error",
+                    "errorMessage": "provider failed token=" + secret + ": " + ("detail " * 500),
+                }
+            ],
+        }
+    if mode == "aborted-old-answer":
+        return {
+            "type": "agent_end",
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "stale old answer"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": ""}],
+                    "stopReason": "aborted",
+                    "errorMessage": "provider aborted the request",
+                },
+            ],
+        }
+    if mode == "empty":
+        return {
+            "type": "agent_end",
+            "messages": [
+                {"role": "assistant", "content": "old answer"},
+                {"role": "user", "content": "new question"},
+            ],
+        }
+    if mode == "top-error":
+        return {
+            "type": "agent_end",
+            "state": "failed",
+            "error": "top-level failure token=" + secret,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "discard me"}],
+                }
+            ],
+        }
+    return {
+        "type": "agent_end",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "fake final answer"}],
+            }
+        ],
+    }
+
+
 def agent_end_later(delay):
     def finish():
         if not aborted:
-            emit(
-                {
-                    "type": "agent_end",
-                    "messages": [
-                        {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "text", "text": "fake final answer"}
-                            ],
-                        }
-                    ],
-                }
-            )
+            emit(agent_end_payload())
 
     timer = threading.Timer(delay, finish)
     timer.start()

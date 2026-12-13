@@ -30,6 +30,7 @@ const ALLOWED_TRANSITIONS = {
 export class RunManager {
     options;
     active = new Map();
+    completionListeners = new Map();
     shuttingDown = false;
     constructor(options) {
         this.options = options;
@@ -40,7 +41,13 @@ export class RunManager {
             throw new Error(`RUN_CONCURRENCY_LIMIT: maximum ${maxConcurrentRuns} active runs`);
         }
         const cwd = this.validateWorkingDirectory(input.working_directory);
-        const profile = resolveAgentProfile(input.agent, this.options.agentProfileModels);
+        const resumeSource = input.resume_from_run_id
+            ? this.validateResumeSource(input, cwd)
+            : undefined;
+        const profile = resolveAgentProfile(input.agent ?? (resumeSource ? "implement" : undefined), this.options.agentProfileModels);
+        if (resumeSource && profile?.name !== "implement") {
+            throw new Error("RESUME_AGENT_MUST_BE_IMPLEMENT: resuming a timed-out run requires agent=implement.");
+        }
         const effectiveInput = {
             ...input,
             provider: input.provider ?? profile?.model_defaults?.provider,
@@ -49,7 +56,9 @@ export class RunManager {
             workspace_mode: profile?.workspace_mode ?? input.workspace_mode,
         };
         const runId = crypto.randomUUID();
-        const workspace = this.prepareWorkspace(cwd, runId, effectiveInput.workspace_mode);
+        const workspace = resumeSource
+            ? this.prepareResumeWorkspace(resumeSource, runId, cwd)
+            : this.prepareWorkspace(cwd, runId, effectiveInput.workspace_mode);
         const agentCwd = workspace.agent_working_directory;
         const now = new Date().toISOString();
         let resolveOnce;
@@ -152,12 +161,79 @@ export class RunManager {
             }
             return active.waitPromise;
         }
+        return Promise.resolve(this.resultFromStore(runId));
+    }
+    /**
+     * Block on completion events until any listed run reaches a terminal state.
+     * Already-terminal runs return immediately; no polling is involved.
+     */
+    async waitAny(runIds, timeoutMs, signal) {
+        const uniqueIds = [...new Set(runIds)];
+        if (uniqueIds.length === 0)
+            throw new Error("run_ids must not be empty.");
+        for (const runId of uniqueIds) {
+            if (!this.options.store.getRun(runId))
+                throw new Error(`Unknown run_id: ${runId}`);
+        }
+        const finished = uniqueIds.find((runId) => this.isSettled(runId));
+        if (finished)
+            return Promise.resolve(this.resultFromStore(finished));
+        for (const id of uniqueIds) {
+            if (!this.active.has(id))
+                throw new Error("Run is not active on this bridge: " + id);
+        }
+        let timeoutTimer;
+        const unsubscribers = [];
+        try {
+            return await new Promise((resolve, reject) => {
+                signal?.throwIfAborted();
+                if (signal) {
+                    const cancel = () => reject(signal.reason);
+                    signal.addEventListener("abort", cancel, { once: true });
+                    unsubscribers.push(() => signal.removeEventListener("abort", cancel));
+                }
+                for (const id of uniqueIds) {
+                    unsubscribers.push(this.addCompletionListener(id, () => {
+                        try {
+                            resolve(this.resultFromStore(id));
+                        }
+                        catch (error) {
+                            reject(error);
+                        }
+                    }));
+                }
+                if (timeoutMs && timeoutMs > 0) {
+                    timeoutTimer = setTimeout(() => {
+                        try {
+                            resolve(this.waitAnyTimeoutResult(uniqueIds));
+                        }
+                        catch (error) {
+                            reject(error);
+                        }
+                    }, timeoutMs);
+                }
+            });
+        }
+        finally {
+            for (const unsubscribe of unsubscribers)
+                unsubscribe();
+            if (timeoutTimer)
+                clearTimeout(timeoutTimer);
+        }
+    }
+    /** Register a one-shot terminal event listener for a run. */
+    subscribeCompletion(runId, listener) {
+        if (!this.options.store.getRun(runId))
+            throw new Error(`Unknown run_id: ${runId}`);
+        return this.addCompletionListener(runId, listener);
+    }
+    resultFromStore(runId) {
         const record = this.options.store.getRun(runId);
         if (!record)
             throw new Error(`Unknown run_id: ${runId}`);
         if (!TERMINAL_STATES.has(record.state))
             throw new Error(`Run ${runId} is not active but is ${record.state}.`);
-        return Promise.resolve({
+        return {
             run_id: runId,
             state: record.state,
             final_answer: record.final_answer ?? "",
@@ -165,7 +241,84 @@ export class RunManager {
             error: record.error,
             session_id: record.session_id,
             workspace: record.workspace,
-        });
+        };
+    }
+    waitAnyTimeoutResult(pendingIds) {
+        const runId = pendingIds[0];
+        const active = this.active.get(runId);
+        if (!active)
+            return this.resultFromStore(runId);
+        return {
+            run_id: runId,
+            state: "running",
+            final_answer: "",
+            session_id: this.getRunSessionId(runId),
+            progress: {
+                elapsed_ms: Date.now() - active.startedAtMs,
+                tool_calls_count: this.options.store.countToolCalls(runId),
+            },
+        };
+    }
+    isSettled(runId) {
+        const active = this.active.get(runId);
+        if (active)
+            return active.settled;
+        const record = this.options.store.getRun(runId);
+        return record ? TERMINAL_STATES.has(record.state) : false;
+    }
+    addCompletionListener(runId, listener) {
+        if (this.isSettled(runId)) {
+            const record = this.options.store.getRun(runId);
+            if (!record)
+                throw new Error(`Unknown run_id: ${runId}`);
+            try {
+                listener({
+                    run_id: runId,
+                    state: record.state,
+                });
+            }
+            catch {
+                // Listener failures must not affect run bookkeeping.
+            }
+            return () => undefined;
+        }
+        let listeners = this.completionListeners.get(runId);
+        if (!listeners) {
+            listeners = new Set();
+            this.completionListeners.set(runId, listeners);
+        }
+        listeners.add(listener);
+        return () => {
+            const current = this.completionListeners.get(runId);
+            if (!current)
+                return;
+            current.delete(listener);
+            if (current.size === 0)
+                this.completionListeners.delete(runId);
+        };
+    }
+    emitTerminal(runId, state) {
+        const event = { run_id: runId, state };
+        const listeners = this.completionListeners.get(runId);
+        if (listeners) {
+            this.completionListeners.delete(runId);
+            for (const listener of [...listeners]) {
+                try {
+                    listener(event);
+                }
+                catch {
+                    // Listener failures must not affect run bookkeeping.
+                }
+            }
+        }
+        if (this.options.onTerminal) {
+            try {
+                this.options.onTerminal(event);
+            }
+            catch {
+                // Listener failures must not affect run bookkeeping.
+            }
+        }
     }
     async waitWithProgress(active, timeoutMs) {
         const runId = active.run_id;
@@ -457,22 +610,14 @@ export class RunManager {
         if (name === "agent_end") {
             this.emitProgress(runId, "finishing");
             const active = this.active.get(runId);
-            const requestedState = String(params.state ?? params.status ?? "completed");
-            const state = active?.state === "stopping"
-                ? "stopped"
-                : requestedState === "failed"
-                    ? "failed"
-                    : "completed";
-            const finalAnswer = String(params.final_answer ??
-                params.answer ??
-                params.message ??
-                extractFinalAnswer(params.messages) ??
-                "");
             this.captureSessionId(runId, params);
             const sessionId = this.getRunSessionId(runId);
-            this.finalizeOnce(runId, state, finalAnswer, state === "failed"
-                ? String(params.error ?? "Pi run failed.")
-                : undefined, sessionId);
+            if (active?.stopRequested || active?.state === "stopping") {
+                this.finalizeOnce(runId, "stopped", "", undefined, sessionId);
+                return;
+            }
+            const outcome = agentEndOutcome(params);
+            this.finalizeOnce(runId, outcome.state, outcome.final_answer, outcome.error, sessionId);
         }
     }
     handleExit(runId, code, signal, exitError) {
@@ -562,6 +707,143 @@ export class RunManager {
         if (!stat.isDirectory())
             throw new Error("working_directory must be an existing directory.");
         return resolved;
+    }
+    validateResumeSource(input, cwd) {
+        const source = this.options.store.getRun(input.resume_from_run_id);
+        if (!source) {
+            throw new Error(`RESUME_SOURCE_NOT_FOUND: ${input.resume_from_run_id}`);
+        }
+        if (source.state !== "timed_out") {
+            throw new Error(`RESUME_SOURCE_NOT_TIMED_OUT: run ${source.run_id} is ${source.state}.`);
+        }
+        if (source.agent !== "implement") {
+            throw new Error(`RESUME_SOURCE_AGENT_NOT_IMPLEMENT: run ${source.run_id} used agent=${source.agent ?? "default"}.`);
+        }
+        if (input.session_id) {
+            throw new Error("RESUME_SESSION_ID_CONFLICT: resume_from_run_id cannot be combined with session_id; a resume starts a new session.");
+        }
+        const workspace = source.workspace;
+        if (!workspace ||
+            workspace.mode !== "worktree" ||
+            !workspace.repo_root ||
+            !workspace.base_commit ||
+            !workspace.source_base_commit ||
+            !workspace.patch_path) {
+            throw new Error(`RESUME_SOURCE_NOT_ISOLATED: run ${source.run_id} has no recoverable isolated worktree patch.`);
+        }
+        const sourceCwd = workspace.original_working_directory ?? source.working_directory;
+        if (!samePath(sourceCwd, cwd)) {
+            throw new Error(`RESUME_WORKING_DIRECTORY_MISMATCH: run ${source.run_id} was created for ${sourceCwd}.`);
+        }
+        const git = this.gitContext(cwd);
+        if (!git || !samePath(git.repoRoot, workspace.repo_root)) {
+            throw new Error(`RESUME_REPOSITORY_MISMATCH: run ${source.run_id} used ${workspace.repo_root}.`);
+        }
+        if (git.baseCommit !== workspace.source_base_commit) {
+            throw new Error(`RESUME_BASELINE_CHANGED: repository HEAD is ${git.baseCommit}, expected ${workspace.source_base_commit}.`);
+        }
+        return source;
+    }
+    prepareResumeWorkspace(source, runId, cwd) {
+        const previous = source.workspace;
+        const repoRoot = previous.repo_root;
+        const baseCommit = previous.base_commit;
+        const sourcePatchPath = previous.patch_path;
+        if (!fs.existsSync(sourcePatchPath) ||
+            !fs.statSync(sourcePatchPath).isFile()) {
+            throw new Error(`RESUME_PATCH_MISSING: ${sourcePatchPath} is not available; refusing to restart from scratch.`);
+        }
+        if (!fs.statSync(sourcePatchPath).size)
+            throw new Error("RESUME_PATCH_EMPTY");
+        const runSlug = runId.slice(0, 8);
+        const worktreeRootName = this.options.worktreeRootName ??
+            process.env.PI_BRIDGE_WORKTREE_ROOT_NAME ??
+            ".pi-subagent-runs";
+        const worktreesRoot = path.join(repoRoot, worktreeRootName);
+        const worktreePath = path.join(worktreesRoot, runId);
+        const artifactsDir = path.join(worktreePath, ".pi-bridge");
+        const branch = `pi/run-${runSlug}`;
+        let registered = false;
+        try {
+            fs.mkdirSync(worktreesRoot, { recursive: true });
+            this.git(repoRoot, [
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                worktreePath,
+                baseCommit,
+            ]);
+            registered = true;
+            fs.mkdirSync(artifactsDir, { recursive: true });
+            const args = [
+                "--binary",
+                "--exclude=.pi-bridge",
+                "--exclude=.pi-bridge/*",
+                sourcePatchPath,
+            ];
+            try {
+                this.git(worktreePath, ["apply", "--check", ...args]);
+                this.git(worktreePath, ["apply", ...args]);
+            }
+            catch (error) {
+                throw new Error("RESUME_PATCH_CONFLICT: " + gitFailure(error));
+            }
+            if (!this.git(worktreePath, [
+                "status",
+                "--porcelain",
+                "--",
+                ".",
+                ":(exclude).pi-bridge",
+            ]).trim()) {
+                throw new Error("RESUME_PATCH_EMPTY: no recoverable changes");
+            }
+            const relativeCwd = path.relative(repoRoot, cwd);
+            const agentCwd = path.join(worktreePath, relativeCwd);
+            const patchPath = path.join(artifactsDir, "changes.patch");
+            return {
+                mode: "worktree",
+                original_working_directory: cwd,
+                agent_working_directory: agentCwd,
+                repo_root: repoRoot,
+                worktree_path: worktreePath,
+                branch,
+                base_commit: baseCommit,
+                source_base_commit: previous.source_base_commit,
+                snapshot_applied: previous.snapshot_applied,
+                target_commit: this.git(repoRoot, ["rev-parse", "HEAD"]).trim(),
+                artifacts_dir: artifactsDir,
+                status_path: path.join(artifactsDir, "status.txt"),
+                patch_path: patchPath,
+                metadata_path: path.join(artifactsDir, "workspace.json"),
+                status_command: `git -C ${quoteShell(worktreePath)} status --short`,
+                diff_command: `git -C ${quoteShell(worktreePath)} diff ${baseCommit} --`,
+                apply_command: `git -C ${quoteShell(repoRoot)} apply ${quoteShell(patchPath)}`,
+                merge_command: `git -C ${quoteShell(repoRoot)} merge --no-ff ${quoteShell(branch)}`,
+                resumed_from_run_id: source.run_id,
+                resumed_patch_path: sourcePatchPath,
+                resumed_base_commit: baseCommit,
+            };
+        }
+        catch (error) {
+            if (registered) {
+                try {
+                    this.git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+                }
+                catch {
+                    fs.rmSync(worktreePath, { recursive: true, force: true });
+                    try {
+                        this.git(repoRoot, ["worktree", "prune"]);
+                    }
+                    catch { }
+                }
+                try {
+                    this.git(repoRoot, ["branch", "-D", branch]);
+                }
+                catch { }
+            }
+            throw error;
+        }
     }
     prepareWorkspace(cwd, runId, mode = "auto") {
         if (mode === "direct") {
@@ -701,11 +983,11 @@ export class RunManager {
                     }
                     catch { }
                 }
+                try {
+                    this.git(git.repoRoot, ["branch", "-D", branch]);
+                }
+                catch { }
             }
-            try {
-                this.git(git.repoRoot, ["branch", "-D", branch]);
-            }
-            catch { }
             throw error;
         }
     }
@@ -743,6 +1025,9 @@ ${task}`;
             const status = this.git(workspace.worktree_path, [
                 "status",
                 "--porcelain=v1",
+                "--",
+                ".",
+                ":(exclude).pi-bridge",
             ]);
             finalized.has_changes = status.trim().length > 0;
             finalized.untracked_files = parseUntrackedFiles(status);
@@ -750,7 +1035,12 @@ ${task}`;
                 fs.writeFileSync(workspace.status_path, status, "utf8");
             }
             if (status.trim()) {
-                this.git(workspace.worktree_path, ["add", "-N", "."]);
+                this.git(workspace.worktree_path, [
+                    "add",
+                    "-N",
+                    ".",
+                    ":(exclude).pi-bridge",
+                ]);
             }
             if (workspace.patch_path && workspace.base_commit) {
                 const patch = this.git(workspace.worktree_path, [
@@ -758,6 +1048,8 @@ ${task}`;
                     "--binary",
                     workspace.base_commit,
                     "--",
+                    ".",
+                    ":(exclude).pi-bridge",
                 ]);
                 fs.writeFileSync(workspace.patch_path, patch, "utf8");
             }
@@ -767,6 +1059,8 @@ ${task}`;
                     "--name-only",
                     workspace.base_commit,
                     "--",
+                    ".",
+                    ":(exclude).pi-bridge",
                 ])
                     .split("\n")
                     .map((entry) => entry.trim())
@@ -827,6 +1121,8 @@ ${task}`;
                 "--numstat",
                 workspace.base_commit,
                 "--",
+                ".",
+                ":(exclude).pi-bridge",
             ])
                 .split("\n")
                 .filter(Boolean)
@@ -969,11 +1265,12 @@ ${task}`;
             clearTimeout(run.timeoutTimer);
         if (run.forceTimer)
             clearTimeout(run.forceTimer);
+        const safeError = error === undefined ? undefined : sanitizeErrorMessage(error);
         const storedAnswer = this.options.redactFinalAnswers && finalAnswer
             ? String(redactSecrets(finalAnswer))
             : finalAnswer;
         this.transition(runId, state, {
-            error,
+            error: safeError,
             final_answer: state === "completed" ? storedAnswer : undefined,
         }, true);
         const workspace = this.finalizeWorkspace(runId);
@@ -982,11 +1279,12 @@ ${task}`;
             state,
             final_answer: finalAnswer,
             agent: run.agent,
-            error,
+            error: safeError,
             session_id: sessionId,
             workspace,
         });
         this.emitProgress(runId, "terminal");
+        this.emitTerminal(runId, state);
         if (terminate) {
             this.killRun(run, "SIGTERM");
             run.killTimer = setTimeout(() => {
@@ -1022,18 +1320,96 @@ ${task}`;
 function isPathWithin(candidate, root) {
     return candidate === root || candidate.startsWith(`${root}${path.sep}`);
 }
-function extractFinalAnswer(messages) {
+function agentEndOutcome(params) {
+    const last = lastAssistantMessage(params.messages);
+    const messageStopReason = normalizeStopReason(last?.stopReason ?? last?.stop_reason);
+    const messageError = textValue(last?.errorMessage ??
+        last?.error_message ??
+        last?.error ??
+        (isRecord(last?.error) ? last.error.message : undefined));
+    const topError = textValue(params.errorMessage ??
+        params.error_message ??
+        params.error ??
+        (isRecord(params.error) ? params.error.message : undefined));
+    const requestedState = normalizeStopReason(params.state ?? params.status ?? params.stopReason ?? params.stop_reason);
+    const failed = messageStopReason === "error" ||
+        messageStopReason === "aborted" ||
+        requestedState === "error" ||
+        requestedState === "aborted" ||
+        requestedState === "failed" ||
+        Boolean(messageError) ||
+        Boolean(topError);
+    // Only the last assistant message belongs to this completion. Never fall
+    // back to an earlier answer from a resumed Pi session.
+    const finalAnswer = last
+        ? textFromContent(last.content)
+        : (textValue(params.final_answer ?? params.answer ?? params.message) ?? "");
+    if (failed) {
+        return {
+            state: "failed",
+            final_answer: "",
+            error: sanitizeErrorMessage(messageError ?? topError ?? "Pi run failed."),
+        };
+    }
+    if (!finalAnswer.trim()) {
+        return {
+            state: "failed",
+            final_answer: "",
+            error: "PI_EMPTY_FINAL_ANSWER: Pi finished without a valid final answer.",
+        };
+    }
+    return { state: "completed", final_answer: finalAnswer };
+}
+function lastAssistantMessage(messages) {
     if (!Array.isArray(messages))
         return undefined;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
         const message = messages[index];
-        if (!isRecord(message) || message.role !== "assistant")
-            continue;
-        const text = textFromContent(message.content);
-        if (text)
-            return text;
+        if (isRecord(message) && message.role === "user")
+            break;
+        if (isRecord(message) && message.role === "assistant")
+            return message;
     }
     return undefined;
+}
+function normalizeStopReason(value) {
+    return typeof value === "string" ? value.trim().toLowerCase() : undefined;
+}
+function textValue(value) {
+    if (typeof value === "string")
+        return value.trim() ? value : undefined;
+    if (value instanceof Error)
+        return value.message || undefined;
+    if (value === true)
+        return "Pi reported an error.";
+    if (isRecord(value) && typeof value.message === "string")
+        return value.message || undefined;
+    return undefined;
+}
+function sanitizeErrorMessage(input) {
+    const redacted = String(redactSecrets(String(input))).trim();
+    return (redacted || "Pi run failed.").slice(0, 1000);
+}
+function samePath(left, right) {
+    if (path.resolve(left) === path.resolve(right))
+        return true;
+    try {
+        return fs.realpathSync(left) === fs.realpathSync(right);
+    }
+    catch {
+        return false;
+    }
+}
+function gitFailure(error) {
+    const stderr = isRecord(error) ? error.stderr : undefined;
+    const detail = Buffer.isBuffer(stderr)
+        ? stderr.toString("utf8")
+        : typeof stderr === "string"
+            ? stderr
+            : error instanceof Error
+                ? error.message
+                : String(error);
+    return detail.trim().slice(0, 1000) || "git apply failed";
 }
 function textFromContent(content) {
     if (typeof content === "string")
