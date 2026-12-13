@@ -127,7 +127,7 @@ async function runHook(
 function postToolUseInput(
   sessionId: string,
   runId: string,
-  hookNotify = true,
+  hookNotify?: boolean,
 ): Record<string, unknown> {
   return {
     hook_event_name: "PostToolUse",
@@ -196,6 +196,45 @@ describe("Codex hook integration", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+  it("keeps detached runs out of hooks and provides optional activity", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-detached-"));
+    const client = await connectBridge(tmp);
+    try {
+      const started = await callTool(client, "pi_start", {
+        task: "detached",
+        working_directory: tmp,
+        workspace_mode: "direct",
+        hook_notify: false,
+      });
+      const run_id = String(started.structured?.run_id);
+      const store = new HookNotifyStore({
+        rootDir: path.join(baseEnv(tmp).PI_BRIDGE_DATA_DIR, "hook-notify"),
+      });
+      expect(store.readRun(run_id)).toBeUndefined();
+      expect(
+        (await callTool(client, "pi_get_run", { run_id })).structured,
+      ).not.toHaveProperty("activity");
+      expect(
+        (await callTool(client, "pi_get_run", { run_id, details: true }))
+          .structured,
+      ).toMatchObject({
+        run_id,
+        activity: { run_id, event_cursor: expect.any(Number) },
+      });
+      expect(
+        (
+          await runHook(
+            "post-tool-use-wait",
+            postToolUseInput("detached", run_id, false),
+            baseEnv(tmp),
+          )
+        ).stdout,
+      ).toBe("");
+    } finally {
+      await client.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
   it("notifies an async completion, blocks Stop once, and clears on read", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-hooks-async-"));
     const client = await connectBridge(tmp, { FAKE_PI_DELAY_MS: "150" });
@@ -204,7 +243,6 @@ describe("Codex hook integration", () => {
         task: "notify async",
         working_directory: tmp,
         workspace_mode: "direct",
-        hook_notify: true,
       });
       const runId = String(started.structured?.run_id);
       const input = postToolUseInput("codex-session-async", runId);
@@ -313,7 +351,7 @@ describe("Codex hook integration", () => {
       expect(JSON.parse(stopA.stdout).reason).toContain(firstId);
       expect(JSON.parse(stopA.stdout).reason).not.toContain(secondId);
 
-      await callTool(client, "pi_wait", { run_id: firstId });
+      await callTool(client, "pi_read_result", { run_id: firstId });
       const stopARead = await runHook(
         "stop",
         stopInput("codex-session-a"),

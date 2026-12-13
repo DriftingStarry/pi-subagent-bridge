@@ -13,10 +13,6 @@ const pythonProbe = fileURLToPath(
 );
 const fakePi = fileURLToPath(new URL("./fixtures/fake-pi.py", import.meta.url));
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function baseEnv(tmp: string, extra: Record<string, string> = {}) {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -35,17 +31,10 @@ async function connectBridge(
   tmp: string,
   extraEnv: Record<string, string> = {},
 ) {
-  const notifications: Array<{
-    method?: string;
-    params?: Record<string, unknown>;
-  }> = [];
   const client = new Client(
     { name: "pi-bridge-integration", version: "0.0.0" },
     { capabilities: {} },
   );
-  client.fallbackNotificationHandler = async (notification) => {
-    notifications.push(notification);
-  };
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [serverEntry],
@@ -54,7 +43,7 @@ async function connectBridge(
     env: baseEnv(tmp, extraEnv),
   });
   await client.connect(transport);
-  return { client, notifications };
+  return client;
 }
 
 async function callTool(
@@ -138,119 +127,50 @@ describe("MCP server integration", () => {
     }
   });
 
-  it("notifies pi_start completion and blocks pi_wait_any on terminal events", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-notify-"));
-    const { client, notifications } = await connectBridge(tmp);
+  it("exposes only the event-driven API and rejects removed calls", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-api-"));
+    const client = await connectBridge(tmp);
     try {
-      const tools = await client.listTools();
-      expect(tools.tools.map((tool) => tool.name)).toContain("pi_wait_any");
-
-      const notified = await callTool(client, "pi_start", {
-        task: "notify me",
-        working_directory: tmp,
-        workspace_mode: "direct",
-        notify_on_completion: true,
-      });
-      const silent = await callTool(client, "pi_start", {
-        task: "stay quiet",
-        working_directory: tmp,
-        workspace_mode: "direct",
-      });
-      expect(notified.isError).toBe(false);
-      expect(silent.isError).toBe(false);
-      const notifiedId = String(notified.structured?.run_id);
-      const silentId = String(silent.structured?.run_id);
-
-      const waited = await callTool(client, "pi_wait_any", {
-        run_ids: [notifiedId, silentId],
-        timeout_ms: 15000,
-      });
-      expect(waited.isError).toBe(false);
-      expect(waited.structured).toMatchObject({ state: "completed" });
-      expect([notifiedId, silentId]).toContain(waited.structured?.run_id);
-
-      const rest = await callTool(client, "pi_wait_any", {
-        run_ids: [notifiedId, silentId],
-      });
-      expect(rest.structured).toMatchObject({ state: "completed" });
-
-      const deadline = Date.now() + 5000;
-      while (
-        !notifications.some(
-          (notification) =>
-            notification.method === "notifications/pi/run_completed",
-        ) &&
-        Date.now() < deadline
-      ) {
-        await delay(25);
-      }
-      const completions = notifications.filter(
-        (notification) =>
-          notification.method === "notifications/pi/run_completed",
-      );
-      expect(completions).toHaveLength(1);
-      expect(completions[0].params).toEqual({
-        run_id: notifiedId,
-        state: "completed",
-      });
-      expect(Object.keys(completions[0].params ?? {}).sort()).toEqual([
-        "run_id",
-        "state",
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual([
+        "pi_apply_changes",
+        "pi_discard_workspace",
+        "pi_doctor",
+        "pi_get_run",
+        "pi_get_run_events",
+        "pi_list_models",
+        "pi_read_result",
+        "pi_start",
+        "pi_steer",
+        "pi_stop",
       ]);
+      const properties = tools.find((t) => t.name === "pi_start")!.inputSchema
+        .properties;
+      expect(properties?.hook_notify).toMatchObject({ default: true });
+      expect(properties).not.toHaveProperty("notify_on_completion");
+      for (const name of [
+        "pi_wait",
+        "pi_wait_any",
+        "pi_run",
+        "pi_recent_tool_calls",
+        "pi_get_run_status",
+      ]) {
+        expect((await callTool(client, name, {})).text).toContain(
+          "Unknown tool",
+        );
+      }
+      expect(
+        (
+          await callTool(client, "pi_start", {
+            task: "obsolete",
+            working_directory: tmp,
+            notify_on_completion: true,
+          })
+        ).isError,
+      ).toBe(true);
     } finally {
       await client.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
-  }, 20000);
-
-  it("pi_wait_any times out as running and reports unknown or oversized ids", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-waitany-"));
-    const { client } = await connectBridge(tmp, {
-      FAKE_PI_DELAY_MS: "1500",
-    });
-    try {
-      const started = await callTool(client, "pi_start", {
-        task: "slow to finish",
-        working_directory: tmp,
-        workspace_mode: "direct",
-      });
-      const runId = String(started.structured?.run_id);
-      const heartbeat = await callTool(client, "pi_wait_any", {
-        run_ids: [runId],
-        timeout_ms: 100,
-      });
-      expect(heartbeat.isError).toBe(false);
-      expect(heartbeat.structured).toMatchObject({
-        run_id: runId,
-        state: "running",
-        final_answer: "",
-      });
-
-      const unknown = await callTool(client, "pi_wait_any", {
-        run_ids: ["00000000-0000-4000-8000-000000000000"],
-      });
-      expect(unknown.isError).toBe(true);
-      expect(unknown.text).toContain("Unknown run_id");
-
-      const oversized = await callTool(client, "pi_wait_any", {
-        run_ids: Array.from(
-          { length: 65 },
-          () => "00000000-0000-4000-8000-000000000000",
-        ),
-      });
-      expect(oversized.isError).toBe(true);
-
-      const completed = await callTool(client, "pi_wait_any", {
-        run_ids: [runId],
-        timeout_ms: 10000,
-      });
-      expect(completed.structured).toMatchObject({
-        run_id: runId,
-        state: "completed",
-      });
-    } finally {
-      await client.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  }, 20000);
+  });
 });

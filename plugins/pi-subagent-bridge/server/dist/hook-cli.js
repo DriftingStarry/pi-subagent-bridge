@@ -34,7 +34,7 @@ async function runPostToolUseHook(store, input, mode, env) {
         return 0;
     if (!isPiStartTool(input.tool_name))
         return 0;
-    if (!isHookOptIn(input.tool_input))
+    if (!isHookEnabled(input.tool_input))
         return 0;
     const sessionId = input.session_id;
     const runId = extractHookRunId(input.tool_response);
@@ -138,8 +138,9 @@ function stopMessage(runId, state) {
 function isPiStartTool(toolName) {
     return typeof toolName === "string" && PI_START_TOOL.test(toolName);
 }
-function isHookOptIn(toolInput) {
-    return isRecord(toolInput) && toolInput.hook_notify === true;
+function isHookEnabled(toolInput) {
+    return (isRecord(toolInput) &&
+        (toolInput.hook_notify === undefined || toolInput.hook_notify === true));
 }
 export function extractHookRunId(value, depth = 0) {
     if (depth > 8)

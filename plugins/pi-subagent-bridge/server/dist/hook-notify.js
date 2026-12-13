@@ -25,7 +25,7 @@ export class HookNotifyStore {
         fs.mkdirSync(this.runsDir, { recursive: true, mode: 0o700 });
         fs.mkdirSync(this.sessionsDir, { recursive: true, mode: 0o700 });
     }
-    /** Create or advance a run record. Only opt-in runs are tracked. */
+    /** Create or advance a run record. Detached runs are excluded. */
     trackRun(runId, state) {
         if (!isRunId(runId))
             return undefined;
@@ -99,7 +99,7 @@ export class HookNotifyStore {
             return false;
         return fs.existsSync(this.readMarkerPath(runId));
     }
-    /** Atomically publish the result-read marker. Idempotent and opt-in only. */
+    /** Atomically publish the result-read marker. Idempotent and tracked only. */
     markRead(runId) {
         const record = this.readRun(runId);
         if (!record || !isTerminal(record.state))
@@ -118,7 +118,7 @@ export class HookNotifyStore {
         }
     }
     /**
-     * Register an opt-in run for a Codex session. Session ids are hashed so no
+     * Register a tracked run for a Codex session. Session ids are hashed so no
      * caller-controlled text ever becomes part of a filesystem path.
      */
     registerSessionRun(sessionId, runId) {

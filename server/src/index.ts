@@ -16,29 +16,25 @@ import { discoverRuntime, findExecutable } from "./runtime-discovery.js";
 import { prepareBridgeDataDir } from "./state-dir.js";
 import { ToolCallStore } from "./tool-call-store.js";
 
-const StartSchema = z.object({
-  task: z.string().min(1),
-  working_directory: z.string().min(1),
-  agent: z.enum(AGENT_PROFILE_NAMES).optional(),
-  provider: z.string().optional(),
-  model_id: z.string().optional(),
-  thinking_level: z.string().optional(),
-  session_id: z.string().optional(),
-  resume_from_run_id: z.string().uuid().optional(),
-  workspace_mode: z
-    .enum(["auto", "snapshot", "clean_head", "worktree", "direct"])
-    .optional(),
-  notify_on_completion: z.boolean().optional(),
-  hook_notify: z.boolean().optional(),
-});
+const StartSchema = z
+  .object({
+    task: z.string().min(1),
+    working_directory: z.string().min(1),
+    agent: z.enum(AGENT_PROFILE_NAMES).optional(),
+    provider: z.string().optional(),
+    model_id: z.string().optional(),
+    thinking_level: z.string().optional(),
+    session_id: z.string().optional(),
+    resume_from_run_id: z.string().uuid().optional(),
+    workspace_mode: z
+      .enum(["auto", "snapshot", "clean_head", "worktree", "direct"])
+      .optional(),
+    hook_notify: z.boolean().default(true),
+  })
+  .strict();
 const RunIdSchema = z.object({ run_id: z.string().uuid() });
-const WaitAnySchema = z.object({
-  run_ids: z.array(z.string().uuid()).min(1).max(64),
-  timeout_ms: z.number().int().min(0).optional(),
-});
-const RecentSchema = z.object({
-  run_id: z.string().uuid().optional(),
-  limit: z.number().int().min(1).max(500).optional(),
+const InspectSchema = RunIdSchema.extend({
+  details: z.boolean().default(false),
 });
 const EventsSchema = z.object({
   run_id: z.string().uuid(),
@@ -106,7 +102,7 @@ const manager = new RunManager({
 });
 
 const server = new Server(
-  { name: "pi-subagent-bridge", version: "0.5.1" },
+  { name: "pi-subagent-bridge", version: "0.6.0" },
   { capabilities: { tools: {} } },
 );
 server.onerror = (error) => {
@@ -121,43 +117,6 @@ server.onerror = (error) => {
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
-    {
-      name: "pi_run",
-      description:
-        "Blocking fallback for clients without completion hooks. Start a Pi coding subagent, wait for completion, and return its answer and structured workspace handoff.",
-      inputSchema: {
-        type: "object",
-        required: ["task", "working_directory"],
-        properties: {
-          task: { type: "string" },
-          working_directory: { type: "string" },
-          agent: agentProfileSchema(),
-          provider: { type: "string" },
-          model_id: { type: "string" },
-          thinking_level: { type: "string" },
-          session_id: { type: "string" },
-          resume_from_run_id: {
-            type: "string",
-            format: "uuid",
-            description:
-              "Resume a timed-out agent=implement run from the same working_directory and git HEAD. The original patch is restored in a new isolated worktree under a fresh session; the original worktree is left untouched.",
-          },
-          workspace_mode: {
-            type: "string",
-            enum: ["auto", "snapshot", "clean_head", "worktree", "direct"],
-          },
-        },
-        additionalProperties: false,
-      },
-      outputSchema: runResultSchema(),
-      annotations: {
-        title: "Delegate to Pi",
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-    },
     {
       name: "pi_list_models",
       description:
@@ -189,7 +148,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_start",
       description:
-        "Prefer hook_notify=true with trusted Codex hooks. Start a Pi RPC subprocess and return a stable run_id immediately. Optionally pass a session_id to continue that Pi session.",
+        "Trusted Codex hooks notify by default. Start a Pi RPC subprocess and return a stable run_id immediately. Optionally pass a session_id to continue that Pi session.",
       inputSchema: {
         type: "object",
         required: ["task", "working_directory"],
@@ -217,15 +176,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             description:
               "Workspace isolation mode. Default auto uses an isolated git worktree when working_directory is in a git repo and returns compact diff/status references instead of inline patches.",
           },
-          notify_on_completion: {
-            type: "boolean",
-            description:
-              "When true, send one notifications/pi/run_completed MCP notification to this connection after the run reaches a terminal state. The payload contains only run_id and state, never the final answer. Defaults to false.",
-          },
           hook_notify: {
             type: "boolean",
+            default: true,
             description:
-              "When true, publish terminal state and a result-read marker for Codex hooks. Defaults to false. Does not expose the final answer through hook state.",
+              "Notify Codex through trusted hooks by default. Set false for detached work.",
           },
         },
         additionalProperties: false,
@@ -271,51 +226,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
-      name: "pi_wait",
-      description:
-        "Wait for a Pi run to reach a terminal state. When timeout_ms is set, returns a progress heartbeat before the timeout elapses instead of blocking until completion. This is not a polling API and request cancellation does not stop the Pi run.",
-      inputSchema: {
-        type: "object",
-        required: ["run_id"],
-        properties: {
-          run_id: { type: "string", format: "uuid" },
-          timeout_ms: {
-            type: "number",
-            description:
-              "Maximum milliseconds to wait before returning a progress heartbeat with state, elapsed_ms, and tool_calls_count. Omit to block until the run completes.",
-          },
-        },
-        additionalProperties: false,
-      },
-      outputSchema: runResultSchema(),
-      annotations: standardAnnotations("Wait for Pi run", true),
-    },
-    {
-      name: "pi_wait_any",
-      description:
-        "Wait for any of up to 64 Pi runs to reach a terminal state using completion events instead of polling. Already-finished runs return immediately. When timeout_ms is set and no run finishes in time, returns only a running heartbeat for one pending run_id.",
-      inputSchema: {
-        type: "object",
-        required: ["run_ids"],
-        properties: {
-          run_ids: {
-            type: "array",
-            items: { type: "string", format: "uuid" },
-            minItems: 1,
-            maxItems: 64,
-          },
-          timeout_ms: {
-            type: "number",
-            description:
-              "Maximum milliseconds to wait before returning a running heartbeat for one pending run. Omit or set to zero to block until any listed run completes.",
-          },
-        },
-        additionalProperties: false,
-      },
-      outputSchema: runResultSchema(),
-      annotations: standardAnnotations("Wait for any Pi run", true),
-    },
-    {
       name: "pi_apply_changes",
       description:
         "Safely apply a completed isolated Pi run's patch after checking the target revision and patch conflicts.",
@@ -354,21 +264,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
-      name: "pi_get_run_status",
-      description:
-        "Return a bounded coordinator-ready snapshot of a run: state, recent activity, changed-file counts, and an event cursor. Use this before steering; it never exposes SQL.",
-      inputSchema: {
-        type: "object",
-        required: ["run_id"],
-        properties: { run_id: { type: "string", format: "uuid" } },
-        additionalProperties: false,
-      },
-      annotations: standardAnnotations("Get Pi run status", true),
-    },
-    {
       name: "pi_get_run_events",
       description:
-        "Read a bounded, sanitized, cursor-based run event feed for a specific run. Use after pi_get_run_status only when its snapshot is insufficient.",
+        "Read a bounded, sanitized, cursor-based run event feed for a specific run. Use after pi_get_run with details=true only when its snapshot is insufficient.",
       inputSchema: {
         type: "object",
         required: ["run_id"],
@@ -384,7 +282,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_steer",
       description:
-        "Inject a bounded follow-up instruction into a running Pi RPC session without stopping or restarting it. Use pi_get_run_status first. Acknowledgement confirms RPC acceptance, not that the agent acted on the instruction.",
+        "Inject a bounded follow-up instruction into a running Pi RPC session without stopping or restarting it. Use pi_get_run with details=true first. Acknowledgement confirms RPC acceptance, not that the agent acted on the instruction.",
       inputSchema: {
         type: "object",
         required: ["run_id", "message"],
@@ -409,32 +307,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
       annotations: standardAnnotations("Stop Pi run", false),
     },
     {
-      name: "pi_recent_tool_calls",
-      description:
-        "Return recent sanitized tool_execution_start audit entries. Do not use as a polling loop.",
-      inputSchema: {
-        type: "object",
-        properties: {
-          run_id: { type: "string", format: "uuid" },
-          limit: { type: "number", minimum: 1, maximum: 500 },
-        },
-        additionalProperties: false,
-      },
-      outputSchema: {
-        type: "object",
-        properties: { result: { type: "array" } },
-        required: ["result"],
-      },
-      annotations: standardAnnotations("Inspect Pi activity", true),
-    },
-    {
       name: "pi_get_run",
       description:
-        "Return diagnostic state including any session_id for recovery and debugging. Not the normal waiting mechanism.",
+        "Inspect a run for recovery or steering. Set details=true for activity, changed files and event cursor. Avoid polling.",
       inputSchema: {
         type: "object",
         required: ["run_id"],
-        properties: { run_id: { type: "string", format: "uuid" } },
+        properties: {
+          run_id: { type: "string", format: "uuid" },
+          details: { type: "boolean", default: false },
+        },
         additionalProperties: false,
       },
       outputSchema: runDiagnosticsSchema(),
@@ -443,7 +325,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_read_result",
       description:
-        "Read a terminal result after a Codex completion hook or an interrupted wait.",
+        "Read a terminal result after a completion notice or during recovery.",
       inputSchema: {
         type: "object",
         required: ["run_id"],
@@ -456,19 +338,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
   try {
     switch (name) {
-      case "pi_run": {
-        const {
-          notify_on_completion: _notifyOnCompletion,
-          hook_notify: _hookNotify,
-          ...startInput
-        } = StartSchema.parse(args ?? {});
-        const started = await manager.start(startInput);
-        return jsonResult(await manager.wait(started.run_id));
-      }
       case "pi_list_models":
         return jsonResult(
           await listModels(
@@ -486,11 +359,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
           ),
         );
       case "pi_start": {
-        const {
-          notify_on_completion: notifyOnCompletion,
-          hook_notify: hookNotify,
-          ...startInput
-        } = StartSchema.parse(args ?? {});
+        const { hook_notify: hookNotify, ...startInput } = StartSchema.parse(
+          args ?? {},
+        );
         const started = await manager.start(startInput);
         if (hookNotify) {
           try {
@@ -502,47 +373,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
             // An unwritable notification directory must not fail the run.
           }
         }
-        if (notifyOnCompletion) {
-          const sendNotification = extra.sendNotification;
-          manager.subscribeCompletion(started.run_id, (event) => {
-            void sendNotification({
-              method: "notifications/pi/run_completed",
-              params: { run_id: event.run_id, state: event.state },
-            }).catch(() => undefined);
-          });
-        }
         return jsonResult(started);
       }
       case "pi_doctor":
         return jsonResult(await doctor());
-      case "pi_wait": {
-        const waitArgs = z
-          .object({
-            run_id: z.string().uuid(),
-            timeout_ms: z.number().int().min(0).optional(),
-          })
-          .parse(args ?? {});
-        const result = await manager.wait(
-          waitArgs.run_id,
-          waitArgs.timeout_ms,
-        );
-        markResultRead(result);
-        return jsonResult(result);
-      }
-      case "pi_wait_any": {
-        const waitArgs = WaitAnySchema.parse(args ?? {});
-        const result = await manager.waitAny(
-          waitArgs.run_ids,
-          waitArgs.timeout_ms,
-          extra.signal,
-        );
-        markResultRead(result);
-        return jsonResult(result);
-      }
-      case "pi_get_run_status":
-        return jsonResult(
-          manager.getRunSnapshot(RunIdSchema.parse(args ?? {}).run_id),
-        );
       case "pi_get_run_events": {
         const parsed = EventsSchema.parse(args ?? {});
         return jsonResult(
@@ -570,16 +404,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
         return jsonResult(
           manager.discardWorkspace(RunIdSchema.parse(args ?? {}).run_id),
         );
-      case "pi_recent_tool_calls": {
-        const parsed = RecentSchema.parse(args ?? {});
-        return jsonResult(manager.recentToolCalls(parsed.limit, parsed.run_id));
-      }
-      case "pi_get_run":
-        return jsonResult(manager.getRun(RunIdSchema.parse(args ?? {}).run_id));
-      case "pi_read_result": {
-        const result = manager.readResult(
-          RunIdSchema.parse(args ?? {}).run_id,
+      case "pi_get_run": {
+        const { run_id, details } = InspectSchema.parse(args ?? {});
+        const run = manager.getRun(run_id);
+        return jsonResult(
+          details ? { ...run, activity: manager.getRunSnapshot(run_id) } : run,
         );
+      }
+      case "pi_read_result": {
+        const result = manager.readResult(RunIdSchema.parse(args ?? {}).run_id);
         markResultRead(result);
         return jsonResult(result);
       }
@@ -677,6 +510,8 @@ function runDiagnosticsSchema() {
       updated_at: { type: "string" },
       working_directory: { type: "string" },
       agent: agentProfileSchema(),
+      session_id: { type: "string" },
+      activity: { type: "object" },
       error: { type: "string" },
       workspace: { type: "object" },
     },

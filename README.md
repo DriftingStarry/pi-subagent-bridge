@@ -2,7 +2,7 @@
 
 Codex plugin marketplace repo that exposes a bundled MCP stdio server for managing Pi coding-agent subprocesses.
 
-> Status: v0.5.1. Linux and macOS are supported; Windows has not yet been tested. Node.js 22+, Python 3, Git, Codex, and the `pi` CLI are required.
+> Status: v0.6.0. Linux and macOS are supported; Windows has not yet been tested. Node.js 22+, Python 3, Git, Codex, and the `pi` CLI are required.
 
 ## What changed in this fork
 
@@ -10,8 +10,8 @@ Based on [Relic-a/pi-subagent-bridge](https://github.com/Relic-a/pi-subagent-bri
 
 | Goal | Use |
 | --- | --- |
-| Continue other work while Pi runs | `pi_start` with `hook_notify: true`, then `pi_read_result` on notification |
-| Wait for the first of several tasks without hooks | `pi_wait_any` with the outstanding run IDs |
+| Continue other work while Pi runs | `pi_start`, then `pi_read_result` on notification |
+| Recover a missed notice | Check `pi_get_run` by ID and read the terminal result |
 | Restore files after an implementation timeout | `resume_from_run_id` with the original run ID |
 | Continue a conversation across worktrees | `session_id` with the latest Pi session ID |
 
@@ -21,7 +21,7 @@ Connection errors and empty answers now produce `failed`. A valid response can s
 
 After installation, open `/hooks` in Codex and review the bundled PostToolUse and Stop commands. Trust the hooks before using this mode. Review again after updates when prompted. No edits to your global skills or hook configuration are needed.
 
-Prefer `pi_start` with `hook_notify: true` for tasks whose results belong in this turn. Continue other work while Pi runs. The background hook adds the run ID and terminal state to Codex context at a safe point. If Codex reaches Stop with outstanding work, the synchronous hook can wait and request continuation. Read each result with `pi_read_result` and verify the work. The hooks cannot restart a closed session.
+`pi_start` enables completion notifications by default. Continue other work while Pi runs. The background hook adds the run ID and terminal state to Codex context at a safe point. If Codex reaches Stop with outstanding work, the synchronous hook can wait and request continuation. Read each result with `pi_read_result` and verify the work. The hooks cannot restart a closed session.
 
 Example arguments for `pi_start` (replace the working directory with your project path)
 
@@ -29,37 +29,34 @@ Example arguments for `pi_start` (replace the working directory with your projec
 {
   "agent": "implement",
   "task": "Fix the failing parser test and run the parser suite.",
-  "working_directory": "/absolute/path/to/project",
-  "hook_notify": true
+  "working_directory": "/absolute/path/to/project"
 }
 ```
 
-The bridge writes status files and watches for filesystem events. The notification contains the run ID and state. Reading a terminal result via `pi_read_result`, `pi_wait` or `pi_wait_any` marks it handled. Stop requests at most one continuation per unread run in the originating Codex session.
+The bridge writes status files and watches for filesystem events. The notification contains the run ID and state. Reading a terminal result via `pi_read_result` marks it handled. Stop requests at most one continuation per unread run in the originating Codex session.
 
-For detached work, omit `hook_notify`. For hosts without trusted hooks, use `pi_run`, `pi_wait` or `pi_wait_any`. The separate `notify_on_completion` option targets custom MCP clients.
+For detached work, set `hook_notify: false`. Keep the run ID. If hooks are unavailable or a notice is missed, inspect the run with `pi_get_run` and use `pi_read_result` once it reaches a terminal state. Avoid polling.
+
+### Migrating from 0.5.x
+
+Version 0.6 removes the blocking MCP tools `pi_run`, `pi_wait` and `pi_wait_any` and the custom `notify_on_completion` option. Start each task with `pi_start` and match completion notices by run ID. Replace `pi_get_run_status` with `pi_get_run` using `details: true` and read the `activity` field. Use `pi_get_run_events` per run in place of `pi_recent_tool_calls`.
 
 ## What It Provides
 
 - `pi_list_models`: searches Pi's structured RPC model catalog. Pass `query` for focused selection such as `gpt 5.5 reasoning`; the server does not scrape terminal-formatted output.
-- `pi_run`: blocking one-call delegation API. It starts Pi, waits internally, and returns structured result and workspace metadata.
 - `pi_doctor`: checks the Pi executable, bridge state, allowed roots, and git availability.
 - `pi_start`: starts one `pi --mode rpc` subprocess per run and returns a stable `run_id` immediately. Pass `session_id` to continue a previous Pi session. By default, git-backed workspaces run in an isolated `git worktree`.
-- `pi_wait_any` blocks on 1–64 run IDs from this bridge. It returns one terminal result in the same shape as `pi_wait`. Remove that ID and repeat for the rest. A positive `timeout_ms` can return a running heartbeat. Zero or omission waits indefinitely. Cancelling the wait leaves the runs active.
-- With `notify_on_completion: true`, `pi_start` sends a best-effort MCP notification on the same connection after the result is available. Subscribe before starting. For example, `{"jsonrpc":"2.0","method":"notifications/pi/run_completed","params":{"run_id":"…","state":"completed"}}`. Fetch the result with `pi_read_result`. Clients may ignore custom notifications. This cannot guarantee waking an ended Codex turn.
-- `pi_wait`: waits for a run to reach `completed`, `failed`, `stopped`, or `timed_out`, plus any Pi `session_id` and compact workspace change references. When `timeout_ms` is provided, it may instead return a non-terminal heartbeat with `progress.elapsed_ms` and `progress.tool_calls_count`; call `pi_wait` again with the same `run_id` to continue waiting.
-- `pi_get_run_status`: returns a bounded activity snapshot for deciding whether and how to steer a run.
 - `pi_get_run_events`: returns a sanitized cursor-based event feed when the status snapshot is insufficient.
 - `pi_steer`: injects a follow-up instruction into a `running` Pi session. Its acknowledgement confirms RPC acceptance; inspect subsequent status/events or the final result to verify that the agent acted on it.
 - `pi_stop`: sends Pi's RPC abort command, waits for the grace period, then terminates the child process group if needed.
-- `pi_recent_tool_calls`: returns timestamped, ordered, sanitized `tool_execution_start` audit entries only.
-- `pi_get_run`: diagnostic state for recovery and debugging, including any Pi `session_id`.
-- `pi_read_result`: reads a terminal result after a completion notice or interrupted wait, including any Pi `session_id`.
+- `pi_get_run` returns diagnostic state and any Pi session ID. Pass `details: true` to include an `activity` snapshot with recent progress, changed files and an event cursor.
+- `pi_read_result`: reads a terminal result after a completion notice or during recovery, including any Pi `session_id`.
 - `pi_apply_changes`: conflict-checks and applies a completed isolated run's patch to the coordinator checkout. Pass `dry_run: true` to perform only the checks.
 - `pi_discard_workspace`: removes a completed run's isolated worktree and branch.
 
 ## Execution Profiles
 
-`pi_run` and `pi_start` accept an optional `agent` profile. Profiles supply Pi's
+`pi_start` accepts an optional `agent` profile. Profiles supply Pi's
 tools, workspace mode, and role instructions at the bridge layer, so task text
 should describe the desired outcome without restating the role:
 
@@ -76,13 +73,13 @@ sandbox for untrusted repositories or tool implementations.
 
 ## Session Continuation
 
-`pi_start` accepts an optional `session_id`. When omitted, Pi creates a normal persistent session. The bridge captures session ids from Pi RPC responses/events and returns them from `pi_wait`, `pi_read_result`, and `pi_get_run`. Pass that value as `session_id` on a later `pi_start` to continue the same Pi conversation.
+`pi_start` accepts an optional `session_id`. When omitted, Pi creates a normal persistent session. The bridge captures session ids from Pi RPC responses/events and returns them from `pi_read_result`, and `pi_get_run`. Pass that value as `session_id` on a later `pi_start` to continue the same Pi conversation.
 
 Use the original working directory and agent profile. The bridge checks that the previous run has ended and its history file is unambiguous. In the same directory, Pi reuses the ID. When isolation changes directories, the bridge forks the history with `--fork` and returns a new session ID. Use that new ID for further follow-ups. Conversation continuation alone does not transfer edited files.
 
 ### Recovering timed-out work
 
-For a timed-out `implement` run, pass `resume_from_run_id` to `pi_start` or `pi_run` together with the same working directory, agent and a task describing the remaining work. Keep the original workspace until verification. The bridge checks the repository HEAD and applies the saved patch in a fresh isolated worktree. Missing, empty or conflicting patches fail the request. The new session starts with the restored files and a new runtime budget. Its patch includes both rounds. Conversation history is separate, so omit `session_id`.
+For a timed-out `implement` run, pass `resume_from_run_id` to `pi_start` together with the same working directory, agent and a task describing the remaining work. Keep the original workspace until verification. The bridge checks the repository HEAD and applies the saved patch in a fresh isolated worktree. Missing, empty or conflicting patches fail the request. The new session starts with the restored files and a new runtime budget. Its patch includes both rounds. Conversation history is separate, so omit `session_id`.
 
 An assistant error, unexpected abort or empty final answer yields `failed`. A valid answer can succeed without file changes. Inspect the workspace before retrying.
 
@@ -96,7 +93,7 @@ An assistant error, unexpected abort or empty final answer yields `failed`. A va
 - `worktree`: require git worktree isolation and fail if `working_directory` is not in a git repo.
 - `direct`: run in `working_directory`.
 
-Worktree results do not inline full diffs into MCP responses. Instead, `pi_start`, `pi_wait`, `pi_get_run`, and `pi_read_result` return compact `workspace` metadata with paths and commands:
+Worktree results do not inline full diffs into MCP responses. Instead, `pi_start`, `pi_get_run`, and `pi_read_result` return compact `workspace` metadata with paths and commands:
 
 - `agent_working_directory`: where Pi actually ran.
 - `branch`, `base_commit`, `target_commit`, and `worktree_path`.
@@ -168,7 +165,7 @@ Environment variables:
 - `PI_BRIDGE_DATA_DIR`: SQLite state directory. Default: `$XDG_STATE_HOME/pi-subagent-bridge`, then `$HOME/.local/state/pi-subagent-bridge`, with the OS temporary directory as a fallback.
 - `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`: optional Pi state overrides. When the agent directory is unset, the bridge reuses an existing `$HOME/.pi/agent` (or the process account's home) so Pi authentication, providers, and models match the user's CLI; otherwise it falls back to `PI_BRIDGE_DATA_DIR/pi-agent`. Sessions default to `PI_BRIDGE_DATA_DIR/pi-agent/sessions` and remain separate from interactive Pi sessions.
 - `PI_BRIDGE_MAX_RUNTIME_MS`: default `1800000`.
-- `PI_BRIDGE_HOOK_TIMEOUT_SEC` bounds each hook wait (1–14400 seconds, default 14400). This does not extend the Pi runtime budget. If a hook expires, recover outstanding IDs with `pi_wait_any`. Both hooks and the MCP server must resolve the same state directory. Set overrides in the Codex launch environment, including `PI_BRIDGE_DATA_DIR` if configured.
+- `PI_BRIDGE_HOOK_TIMEOUT_SEC` bounds each hook wait (1–14400 seconds, default 14400). This does not extend the Pi runtime budget. If a hook expires, check each outstanding ID with `pi_get_run`. Both hooks and the MCP server must resolve the same state directory. Set overrides in the Codex launch environment, including `PI_BRIDGE_DATA_DIR` if configured.
 - `PI_BRIDGE_STOP_GRACE_MS`: default `5000`.
 - `PI_BRIDGE_MAX_TOOL_CALLS`: default `1000`.
 - `PI_BRIDGE_MAX_RUNS`: default `200`.
@@ -211,7 +208,7 @@ node scripts/validate-plugin.mjs
 - Working directories are restricted to configured allowed roots, reject `..` traversal segments, and are checked through canonical paths to prevent symlink escapes.
 - Tool-call audit storage records only `tool_execution_start` metadata. It never persists tool results, output chunks, or `tool_execution_end` result content.
 - Arguments are redacted for likely credentials, tokens, passwords, authorization headers, and common API-key patterns before persistence.
-- Completed model responses are persisted only as final answers for interrupted-wait recovery.
+- Completed model responses are persisted only as final answers for recovery after missed notices.
 - Final answers may contain secrets. Enable `PI_BRIDGE_REDACT_FINAL_ANSWERS=1` when recovery fidelity is less important than minimizing persisted secret risk.
 - Report suspected vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
