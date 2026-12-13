@@ -7,13 +7,15 @@
           {
             "type": "command",
             "command": "node \"$PLUGIN_ROOT/server/dist/hook-cli.js\" post-tool-use",
-            "timeout": 30
+            "timeout": 30,
+            "statusMessage": "Pi · 登记子任务"
           },
           {
             "type": "command",
             "command": "node \"$PLUGIN_ROOT/server/dist/hook-cli.js\" post-tool-use-wait",
             "timeout": 14460,
-            "async": true
+            "async": true,
+            "statusMessage": "Pi · 等待完成通知"
           }
         ]
       }
@@ -24,7 +26,8 @@
           {
             "type": "command",
             "command": "node \"$PLUGIN_ROOT/server/dist/hook-cli.js\" stop",
-            "timeout": 14460
+            "timeout": 14460,
+            "statusMessage": "Pi · 等待结果并继续"
           }
         ]
       }

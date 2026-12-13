@@ -106,7 +106,7 @@ const manager = new RunManager({
 });
 
 const server = new Server(
-  { name: "pi-subagent-bridge", version: "0.5.0" },
+  { name: "pi-subagent-bridge", version: "0.5.1" },
   { capabilities: { tools: {} } },
 );
 server.onerror = (error) => {

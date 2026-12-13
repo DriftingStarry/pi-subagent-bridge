@@ -1,6 +1,6 @@
 {
   "name": "pi-subagent-bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Codex plugin for running isolated Pi coding-agent subprocesses through MCP.",
   "type": "module",
   "bin": {
