@@ -65,7 +65,8 @@ should describe the desired outcome without restating the role:
 - `review`: independently audit correctness, regressions, security, and missing
   verification. It has the same read-only tools and reports findings by severity.
 - `implement`: make and verify scoped changes with read/write tools in an
-  isolated git worktree.
+  isolated git worktree from HEAD. Pending coordinator changes are excluded,
+  including patches applied by `pi_apply_changes` until committed.
 
 The selected profile overrides a caller-supplied `workspace_mode`. Explore and
 Review are read-only at the Pi tool layer; they are not an operating-system
@@ -90,7 +91,7 @@ An assistant error, unexpected abort or empty final answer yields `failed`. A va
 - `auto` (default): create an isolated snapshot worktree containing current tracked and untracked coordinator state. Pi's returned patch contains only changes made after that snapshot.
 - `snapshot`: require the snapshot behavior used by `auto` for git workspaces.
 - `clean_head`: create the isolated worktree from clean `HEAD`, excluding uncommitted coordinator state.
-- `worktree`: require git worktree isolation and fail if `working_directory` is not in a git repo.
+- `worktree`: start from clean HEAD, require git worktree isolation and fail if `working_directory` is not in a git repo.
 - `direct`: run in `working_directory`.
 
 Worktree results do not inline full diffs into MCP responses. Instead, `pi_start`, `pi_get_run`, and `pi_read_result` return compact `workspace` metadata with paths and commands:
