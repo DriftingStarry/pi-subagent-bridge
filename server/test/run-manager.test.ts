@@ -1222,6 +1222,8 @@ index 0000000..6b1b0b1
       "-m",
       "base",
     ]);
+    fs.writeFileSync(path.join(tmp, "tracked.txt"), "pending\n");
+    fs.writeFileSync(path.join(tmp, "pending.txt"), "untracked\n");
 
     const started = await manager.start({
       agent: "implement",
@@ -1244,6 +1246,11 @@ index 0000000..6b1b0b1
       "You are an implementation subagent.",
     );
     expect(result.agent).toBe("implement");
+    const root = started.workspace.worktree_path!;
+    expect(fs.readFileSync(path.join(root, "tracked.txt"), "utf8")).toBe(
+      "base\n",
+    );
+    expect(fs.existsSync(path.join(root, "pending.txt"))).toBe(false);
     expect(manager.discardWorkspace(started.run_id)).toEqual({
       run_id: started.run_id,
       discarded: true,
