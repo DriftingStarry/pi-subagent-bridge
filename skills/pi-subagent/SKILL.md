@@ -56,19 +56,21 @@ not as an operating-system sandbox for untrusted repositories.
   `"clean_head"` when isolation is mandatory, and use `"direct"` only when
   editing the primary checkout is authorized and isolation is optional.
 
-### Prefer Codex completion hooks
+### Waiting, status and results
 
-1. Use `pi_start` for single and concurrent tasks. Notifications are enabled by default. Keep each run ID. Set `hook_notify: false` only for intentionally detached work.
-2. Continue independent work. If only Pi work remains, give a brief waiting update and let the Stop hook wait. Do not claim completion while results are outstanding. Avoid status loops, repeated waits and sleep calls.
-3. On a PostToolUse completion notice or Stop continuation, match the ID against outstanding tasks and call `pi_read_result` once per ID. Ignore duplicate notices for handled runs. Check the terminal state, review changes and finish the original request. A notification alone does not establish success.
-4. If hook availability is unknown, check the host's hook status when available. Use the fallback below if hooks are unsupported, untrusted, unavailable or interrupted. Do not bypass hook trust.
+- Start each task with `pi_start` and retain its run ID. Continue independent work without checking Pi progress. When only Pi remains, give a brief waiting update and yield for completion. Keep outstanding tasks open.
+- On completion, match the run ID and call `pi_read_result` directly once. Ignore duplicate notices for handled runs. Check the terminal state and verify the work before reporting success.
+- Do not poll. Call `pi_get_run` once per explicit user status request, concrete intervention requiring missing context, recovery of an interrupted or detached run, or diagnosed failure. A repeat requires new evidence or a new request. Elapsed time, silence, routine progress updates and local checks do not justify inspection, and never append speculative status checks to builds, tests or reviews. Do not use event queries, result reads, workspace checks or sleep loops to wait, and never start a duplicate run to recover status.
 
-### Fallback and recovery
+### Steering
 
-- If a notification is missed or hooks are unavailable, inspect the saved ID with `pi_get_run`. For a terminal run call `pi_read_result`. If still active, retain the ID and report the pending state when needed. Avoid polling or starting a duplicate run.
-- Before calling `pi_steer`, call `pi_get_run` with `details: true` and confirm the run is `running`. A steer acknowledgement confirms that Pi accepted the RPC request; inspect later status/events or the final result to verify that the agent acted on it.
-- Use `pi_get_run_events` only when the bounded status snapshot does not show enough context to decide whether or how to steer.
-- Use `pi_read_result` or `pi_get_run` to retrieve the run's `session_id`. Continuing that session with `pi_start` requires the same `working_directory` and the same `agent`, and it reads Pi history stored with the previous workspace: do not `pi_discard_workspace` a run you intend to continue. A new worktree forks that history.
+- Send a clear correction or new requirement directly with `pi_steer`; the server checks that the run is running. If the correction depends on missing activity, call `pi_get_run` with `details: true` first. Use `pi_get_run_events` only if the snapshot leaves a specific question unresolved.
+- An acknowledgement confirms RPC acceptance only. Verify the correction in the final result without a follow-up status check.
+- If steering fails because the run is not active (`RUN_NOT_ACTIVE` or `RUN_NOT_ACTIVE_AFTER_STEER`), inspect the run once with `pi_get_run`; if it is terminal, read the result with `pi_read_result` and check whether the correction took effect.
+
+### Recovery and integration
+
+- Use the `session_id` from `pi_read_result` or a recovery snapshot. Continuing that session with `pi_start` requires the same `working_directory` and the same `agent`, and it reads Pi history stored with the previous workspace: do not `pi_discard_workspace` a run you intend to continue. A new worktree forks that history.
 - Continuing a session restores the conversation, not files. To rework a finished `implement` run, keep its workspace, start from the same HEAD, and have the worker apply the reviewed `workspace.patch_path` before changing anything; then verify the returned patch covers every round and stop if the baseline or the restored changes are incomplete.
 - After an implement timeout, preserve the source workspace. To finish saved changes, use resume_from_run_id with the same working_directory and agent, describe remaining work and omit session_id. Verify the combined patch before discarding either workspace. If recovery fails, inspect the original patch before considering a restart.
 - When a result includes `workspace`, inspect changes through `workspace.status_command`, `workspace.diff_command`, `workspace.patch_path`, or the listed `changed_files`. Do not request or paste the full patch into model context unless the task specifically needs it.

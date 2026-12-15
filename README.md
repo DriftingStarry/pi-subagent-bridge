@@ -11,7 +11,7 @@ Based on [Relic-a/pi-subagent-bridge](https://github.com/Relic-a/pi-subagent-bri
 | Goal | Use |
 | --- | --- |
 | Continue other work while Pi runs | `pi_start`, then `pi_read_result` on notification |
-| Recover a missed notice | Check `pi_get_run` by ID and read the terminal result |
+| Recover interrupted work | Check `pi_get_run` once by ID and read the terminal result |
 | Restore files after an implementation timeout | `resume_from_run_id` with the original run ID |
 | Continue a conversation across worktrees | `session_id` with the latest Pi session ID |
 
@@ -23,6 +23,14 @@ After installation, open `/hooks` in Codex and review the bundled PostToolUse an
 
 `pi_start` enables completion notifications by default. Continue other work while Pi runs. The background hook adds the run ID and terminal state to Codex context at a safe point. If Codex reaches Stop with outstanding work, the synchronous hook can wait and request continuation. Read each result with `pi_read_result` and verify the work. The hooks cannot restart a closed session.
 
+The bridge writes status files and watches for filesystem events. The notification contains the run ID and state. Reading a terminal result via `pi_read_result` marks it handled. Stop requests at most one continuation per unread run in the originating Codex session.
+
+For detached work, set `hook_notify: false`. Keep the run ID. If hooks are unavailable or a notice is missed, inspect the run with `pi_get_run` and use `pi_read_result` once it reaches a terminal state. Avoid polling.
+
+## Running a task
+
+Keep the run ID returned by `pi_start`. Continue independent work or yield for completion. On notification, call `pi_read_result` directly once per run and verify the result.
+
 Example arguments for `pi_start` (replace the working directory with your project path)
 
 ```json
@@ -33,9 +41,7 @@ Example arguments for `pi_start` (replace the working directory with your projec
 }
 ```
 
-The bridge writes status files and watches for filesystem events. The notification contains the run ID and state. Reading a terminal result via `pi_read_result` marks it handled. Stop requests at most one continuation per unread run in the originating Codex session.
-
-For detached work, set `hook_notify: false`. Keep the run ID. If hooks are unavailable or a notice is missed, inspect the run with `pi_get_run` and use `pi_read_result` once it reaches a terminal state. Avoid polling.
+Inspect status once per explicit user request, concrete intervention needing context, recovery of interrupted or detached work, or diagnosed failure. Silence and elapsed time alone do not justify a query. Never poll or add routine status checks to local work.
 
 ### Migrating from 0.5.x
 
@@ -47,7 +53,7 @@ Version 0.6 removes the blocking MCP tools `pi_run`, `pi_wait` and `pi_wait_any`
 - `pi_doctor`: checks the Pi executable, bridge state, allowed roots, and git availability.
 - `pi_start`: starts one `pi --mode rpc` subprocess per run and returns a stable `run_id` immediately. Pass `session_id` to continue a previous Pi session. By default, git-backed workspaces run in an isolated `git worktree`.
 - `pi_get_run_events`: returns a sanitized cursor-based event feed when the status snapshot is insufficient.
-- `pi_steer`: injects a follow-up instruction into a `running` Pi session. Its acknowledgement confirms RPC acceptance; inspect subsequent status/events or the final result to verify that the agent acted on it.
+- `pi_steer`: sends a correction directly to a running session without a status precheck. Verify that Pi acted on it in the final result.
 - `pi_stop`: sends Pi's RPC abort command, waits for the grace period, then terminates the child process group if needed.
 - `pi_get_run` returns diagnostic state and any Pi session ID. Pass `details: true` to include an `activity` snapshot with recent progress, changed files and an event cursor.
 - `pi_read_result`: reads a terminal result after a completion notice or during recovery, including any Pi `session_id`.
@@ -106,7 +112,7 @@ This lets the coordinator inspect changes with normal git commands, or apply the
 
 ## Install or update this fork
 
-Run these commands from a checkout of [DriftingStarry/pi-subagent-bridge](https://github.com/DriftingStarry/pi-subagent-bridge) with Node.js 22 or later. The local tarball includes this fork's hooks and skill. Installing the registry package by name can replace them with upstream code.
+Run these commands from a checkout of [DriftingStarry/pi-subagent-bridge](https://github.com/DriftingStarry/pi-subagent-bridge) with Node.js 22 or later. The local tarball includes this fork's server, hooks and skill. Installing the registry package by name can replace them with upstream code.
 
 ```bash
 npm ci

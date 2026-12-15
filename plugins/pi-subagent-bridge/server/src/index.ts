@@ -148,7 +148,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_start",
       description:
-        "Trusted Codex hooks notify by default. Start a Pi RPC subprocess and return a stable run_id immediately. Optionally pass a session_id to continue that Pi session.",
+        "Start a Pi RPC subprocess and retain its run_id. Continue independent work or yield for completion. Read the result directly on notification. Pass session_id to continue a Pi session.",
       inputSchema: {
         type: "object",
         required: ["task", "working_directory"],
@@ -180,7 +180,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "boolean",
             default: true,
             description:
-              "Notify Codex through trusted hooks by default. Set false for detached work.",
+              "Set false only for detached work.",
           },
         },
         additionalProperties: false,
@@ -266,7 +266,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_get_run_events",
       description:
-        "Read a bounded, sanitized, cursor-based run event feed for a specific run. Use after pi_get_run with details=true only when its snapshot is insufficient.",
+        "Read sanitized events only to resolve a specific question left open by an activity snapshot. Never poll for progress.",
       inputSchema: {
         type: "object",
         required: ["run_id"],
@@ -282,7 +282,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_steer",
       description:
-        "Inject a bounded follow-up instruction into a running Pi RPC session without stopping or restarting it. Use pi_get_run with details=true first. Acknowledgement confirms RPC acceptance, not that the agent acted on the instruction.",
+        "Send a concrete correction directly to a running Pi session without a status precheck. The server checks run state. Acknowledgement confirms RPC acceptance. Verify compliance in the final result.",
       inputSchema: {
         type: "object",
         required: ["run_id", "message"],
@@ -309,7 +309,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_get_run",
       description:
-        "Inspect a run for recovery or steering. Set details=true for activity, changed files and event cursor. Avoid polling.",
+        "Inspect once per explicit user status request, concrete intervention needing context, interrupted or detached run recovery, or diagnosed failure. Use details=true for activity. Never poll or check routinely alongside local work.",
       inputSchema: {
         type: "object",
         required: ["run_id"],
@@ -325,7 +325,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: "pi_read_result",
       description:
-        "Read a terminal result after a completion notice or during recovery.",
+        "Read the terminal result directly once per completed run on notification or during recovery. Never poll for completion.",
       inputSchema: {
         type: "object",
         required: ["run_id"],
