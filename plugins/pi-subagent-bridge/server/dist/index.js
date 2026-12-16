@@ -135,7 +135,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
         {
             name: "pi_start",
-            description: "Start a Pi RPC subprocess and retain its run_id. Continue independent work or yield for completion. Read the result directly on notification. Pass session_id to continue a Pi session.",
+            description: "Start a Pi RPC subprocess and retain its run_id. Continue independent work. When only Pi remains, end the turn so the Stop hook can wait and request continuation. Never use wait_agent for Pi. Read the result directly on notification. Pass session_id to continue a Pi session.",
             inputSchema: {
                 type: "object",
                 required: ["task", "working_directory"],

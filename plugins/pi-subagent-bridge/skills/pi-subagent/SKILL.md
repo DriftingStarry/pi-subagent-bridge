@@ -56,10 +56,25 @@ not as an operating-system sandbox for untrusted repositories.
   `"clean_head"` when isolation is mandatory, and use `"direct"` only when
   editing the primary checkout is authorized and isolation is optional.
 
-### Waiting, status and results
+### Hook-driven completion
 
-- Start each task with `pi_start` and retain its run ID. Continue independent work without checking Pi progress. When only Pi remains, give a brief waiting update and yield for completion. Keep outstanding tasks open.
-- On completion, match the run ID and call `pi_read_result` directly once. Ignore duplicate notices for handled runs. Check the terminal state and verify the work before reporting success.
+- Start each task with `pi_start` and retain its run ID. Completion notifications
+  are enabled by default. Continue independent work without checking Pi progress.
+- Never call `wait_agent` to wait for Pi, even once. It waits for the host's
+  built-in subagents. Do not use sleeps, timers or idle tool calls to wait for Pi.
+- When only Pi work remains, end the current turn with a brief progress update.
+  Make no further tool calls to wait. With notifications enabled and hooks active,
+  the Stop hook waits for an unread result and requests continuation.
+  Keep the task pending until you verify the result.
+- On a completion notification or Stop hook continuation, match the run ID and
+  call `pi_read_result` directly once. Ignore duplicate notices for handled runs.
+  Check the terminal state and verify the work before reporting success.
+  If other Pi runs remain, follow the same workflow again.
+
+### Status and recovery
+
+- If hooks are unavailable or `hook_notify` is false, retain the run ID for
+  manual recovery. Do not simulate notifications with a waiting loop.
 - Do not poll. Call `pi_get_run` once per explicit user status request, concrete intervention requiring missing context, recovery of an interrupted or detached run, or diagnosed failure. A repeat requires new evidence or a new request. Elapsed time, silence, routine progress updates and local checks do not justify inspection, and never append speculative status checks to builds, tests or reviews. Do not use event queries, result reads, workspace checks or sleep loops to wait, and never start a duplicate run to recover status.
 
 ### Steering
